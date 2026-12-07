@@ -599,5 +599,14 @@ POSITIONAL_FIELD_ORDER = (
     "allow_private_media_hosts",
     "_moe_runner_backend_explicitly_set",
     "_speculative_moe_runner_backend_explicitly_set",
+    "enable_atom_prefill_delayer",
+    "atom_prefill_delayer_target_fill",
+    "atom_prefill_delayer_ttft_max_ticks",
+    "atom_prefill_delayer_partial_max_ticks",
+    "atom_prefill_delayer_stall_ticks",
+    "atom_prefill_delayer_kv_high_watermark",
+    "atom_prefill_delayer_token_usage_low_watermark",
+    "atom_prefill_delayer_max_queue_ms",
+    "atom_prefill_delayer_decode_interval",
 )
 # fmt: on

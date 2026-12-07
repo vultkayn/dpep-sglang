@@ -143,6 +143,11 @@ from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
 from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
 from sglang.srt.lora.lora_drainer import LoRADrainer
 from sglang.srt.lora.lora_overlap_loader import LoRAOverlapLoader
+from sglang.srt.managers.atom_prefill_delayer import (
+    ATOMPrefillDelayer,
+    ATOMPrefillGatePass,
+    ATOMPrefillSignals,
+)
 from sglang.srt.managers.deferred_output import ResponseCompletion
 from sglang.srt.managers.disagg_service import maybe_create_ascend_config_store
 from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
@@ -539,6 +544,9 @@ class Scheduler(
     # Class-level defaults so stub schedulers built via __new__ skip the log.
     log_schedule_decisions: bool = False
     _last_empty_schedule_decision: Optional[Tuple[int, ...]] = None
+    # --enable-atom-prefill-delayer; set by init_schedule_policy.
+    atom_prefill_delayer: Optional[ATOMPrefillDelayer] = None
+    _atom_arrived_requests: int = 0
 
     def __init__(
         self,
@@ -1572,6 +1580,137 @@ class Scheduler(
             metrics_collector=self.metrics_collector,
         )
 
+    def _build_atom_prefill_delayer(self) -> Optional[ATOMPrefillDelayer]:
+        """The ATOM prefill delayer for this rank, or None where it has nothing
+        to do (ATOM coalesces a single DP rank only to protect decode)."""
+        schedule = get_schedule()
+        mode = get_disagg().disaggregation_mode
+        if mode != DisaggregationMode.NULL.value:
+            # A decode engine schedules no prefill; a prefill engine runs no
+            # decode, so the delayer would release every pass.
+            logger.info(
+                "Ignoring --enable-atom-prefill-delayer on a disaggregated %s engine.",
+                mode,
+            )
+            return None
+        parallel = get_parallel()
+        # A DP rank's TP ranks: one attention-TP group per attention-CP rank.
+        ranks_per_dp = parallel.attn_tp_size * parallel.attn_cp_size
+        dp_size = parallel.tp_size // ranks_per_dp if parallel.attn_dp_enabled else 1
+        if dp_size == 1 and schedule.atom_prefill_delayer_decode_interval == 0:
+            logger.warning(
+                "--enable-atom-prefill-delayer has no effect without data-parallel "
+                "attention unless --atom-prefill-delayer-decode-interval is positive."
+            )
+            return None
+        return ATOMPrefillDelayer(
+            dp_size=dp_size,
+            # Spans every TP rank: a DP rank's leader reports for its TP ranks.
+            cpu_group=parallel.tp_group.cpu_group if parallel.tp_size > 1 else None,
+            max_num_batched_tokens=self.max_prefill_tokens,
+            target_fill=schedule.atom_prefill_delayer_target_fill,
+            ttft_max_ticks=schedule.atom_prefill_delayer_ttft_max_ticks,
+            partial_max_ticks=schedule.atom_prefill_delayer_partial_max_ticks,
+            stall_ticks=schedule.atom_prefill_delayer_stall_ticks,
+            kv_high_watermark=schedule.atom_prefill_delayer_kv_high_watermark,
+            token_usage_low_watermark=schedule.atom_prefill_delayer_token_usage_low_watermark,
+            max_queue_ms=schedule.atom_prefill_delayer_max_queue_ms,
+            prefill_decode_interval=schedule.atom_prefill_delayer_decode_interval,
+            dp_rank=parallel.tp_rank // ranks_per_dp if dp_size > 1 else 0,
+            is_leader=parallel.tp_rank % ranks_per_dp == 0,
+        )
+
+    def _atom_prefill_signals(self, running_batch: ScheduleBatch) -> ATOMPrefillSignals:
+        """This rank's state for the ATOM prefill delayer's decision this pass."""
+        chunked_req = self.chunked_req
+        running_decode = (
+            0
+            if running_batch.is_empty() or running_batch.is_prefill_only
+            else running_batch.batch_size()
+        )
+        oldest_waiting_age_ms = 0.0
+        if self.atom_prefill_delayer.max_queue_ms is not None and self.waiting_queue:
+            # Since arrival, as ATOM ages a request; the queue entry time
+            # restarts on a retraction.
+            oldest = min(
+                req.time_stats.scheduler_recv_time for req in self.waiting_queue
+            )
+            oldest_waiting_age_ms = max(0.0, (time.perf_counter() - oldest) * 1000.0)
+        next_completion_steps = None
+        if not self.waiting_queue and chunked_req is None and running_decode:
+            next_completion_steps = self._next_decode_completion_steps(running_batch)
+        arrived, self._atom_arrived_requests = self._atom_arrived_requests, 0
+        return ATOMPrefillSignals(
+            running_decode_batch=running_decode,
+            kv_usage=self.pool_stats_observer.get_pool_stats().get_max_pool_usage(),
+            has_partial=chunked_req is not None,
+            pending_tokens=self._atom_pending_prefill_tokens,
+            oldest_waiting_age_ms=oldest_waiting_age_ms,
+            waiting_requests=len(self.waiting_queue) + (chunked_req is not None),
+            arrived_requests=arrived,
+            next_completion_steps=next_completion_steps,
+        )
+
+    def _atom_pending_prefill_tokens(self, cap: int) -> int:
+        """Uncached prompt tokens of the chunk's rest and the waiting queue,
+        estimated as SchedulerLoadInquirer.get_num_waiting_uncached_tokens does
+        and scanned only up to ``cap``, as ATOM's ``_waiting_new_token_count``."""
+        chunked_req = self.chunked_req
+        pending = 0
+        if chunked_req is not None:
+            pending = max(0, chunked_req.seqlen - chunked_req.prefix_len)
+        if pending >= cap:
+            return cap
+        matched = self.policy.waiting_queue_prefix_matched(self.waiting_queue)
+        cache_miss_rate = 1.0 - self.metrics_reporter.recent_cache_hit_rate
+        for req in self.waiting_queue:
+            if matched:
+                pending += max(0, req.seqlen - req.num_matched_prefix_tokens)
+            else:
+                pending += int(req.seqlen * cache_miss_rate)
+            if pending >= cap:
+                return cap
+        return pending
+
+    def _next_decode_completion_steps(
+        self, running_batch: ScheduleBatch
+    ) -> Optional[int]:
+        """Decode steps until the first running request reaches max_new_tokens
+        if every step accepts all its draft tokens (EOS can come sooner), as
+        ATOM's scheduler reports it; None without such a bound."""
+        fewest = None
+        for req in running_batch.reqs:
+            max_new_tokens = req.sampling_params.max_new_tokens
+            if max_new_tokens is None:
+                continue
+            left = max(0, max_new_tokens - len(req.output_ids))
+            if fewest is None or left < fewest:
+                fewest = left
+        if fewest is None:
+            return None
+        tokens_per_step = 1
+        if not self.spec_algorithm.is_none():
+            tokens_per_step = get_spec().speculative_num_draft_tokens or 1
+        return -(-fewest // tokens_per_step)
+
+    def _notify_atom_prefill_delayer(self, batch: Optional[ScheduleBatch]) -> None:
+        """Report a prefill this pass launches, the way SGLang arms its own
+        decode interval (``_arm_prefill_decode_interval``): the next decision
+        then holds decode protection. A decode batch DP attention converted to
+        extend, or an idle batch, carries no prefill tokens."""
+        if (
+            self.atom_prefill_delayer is None
+            or batch is None
+            or not batch.forward_mode.is_extend_without_speculative()
+        ):
+            return
+        num_decoding = len(batch.decoding_reqs or ())
+        prefill_tokens = batch.extend_num_tokens - num_decoding
+        if prefill_tokens > 0:
+            self.atom_prefill_delayer.notify_prefill_executed(
+                prefill_tokens, decoded=num_decoding > 0
+            )
+
     def init_schedule_policy(self):
         # Init schedule policy and new token estimation
         self.policy = SchedulePolicy(
@@ -1623,6 +1762,12 @@ class Scheduler(
                     token_usage_low_watermark=get_schedule().prefill_delayer_token_usage_low_watermark,
                     debug_log_enabled=get_parallel().attn_tp_rank == 0,
                 )
+        # --enable-atom-prefill-delayer: the port of ATOM's prefill coalescer.
+        self.atom_prefill_delayer = None
+        # Requests queued since its previous decision.
+        self._atom_arrived_requests = 0
+        if get_schedule().enable_atom_prefill_delayer:
+            self.atom_prefill_delayer = self._build_atom_prefill_delayer()
 
         # NOTE: preemption is enabled by default for priority scheduling.
         # TODO(ch-wan): a unified pool admits by pricing demands, and preemption
@@ -4038,6 +4183,8 @@ class Scheduler(
                 return
             req.time_stats.set_wait_queue_entry_time()
             req.arrival_processed_tokens = self.processed_tokens_counter
+            if not is_retracted:
+                self._atom_arrived_requests += 1
         elif self.disaggregation_mode == DisaggregationMode.PREFILL:
             self._prefetch_kvcache(req)
             self.disagg_prefill_bootstrap_queue.add(
@@ -4573,6 +4720,7 @@ class Scheduler(
         # back as last_batch and is filtered in place, not merged with itself.
         ret = self.dp_attn_adapter.maybe_convert_decode_to_extend(ret)
         self._arm_prefill_decode_interval(ret)
+        self._notify_atom_prefill_delayer(ret)
 
         # Handle ngram embedding
         ret = self.ngram_embedding_manager.prepare_for_forward(
@@ -4622,6 +4770,11 @@ class Scheduler(
             prefill_delayer_single_pass = PrefillDelayerSinglePassExecutor(
                 self.prefill_delayer, token_usage=max_pool_usage
             )
+        elif self.atom_prefill_delayer is not None:
+            # Duck-types the executor: PrefillAdder's call sites gate admission.
+            prefill_delayer_single_pass = ATOMPrefillGatePass(
+                self.atom_prefill_delayer, self._atom_prefill_signals(running_batch)
+            )
 
         ret, running_batch = self._get_new_batch_prefill_raw(
             prefill_delayer_single_pass=prefill_delayer_single_pass,
@@ -4636,6 +4789,11 @@ class Scheduler(
                 self.max_prefill_bs = self.prefill_bs_tracker.observe_attempt(
                     observed_prefill_bs
                 )
+        elif self.atom_prefill_delayer is not None:
+            # The collective of a pass no call site negotiated.
+            prefill_delayer_single_pass.finalize(
+                actual_prefill_bs=ret.batch_size() if ret is not None else 0
+            )
 
         return NextBatchPlan(batch_to_run=ret, running_batch=running_batch)
 
@@ -4694,7 +4852,9 @@ class Scheduler(
 
     def _get_new_batch_prefill_raw(
         self,
-        prefill_delayer_single_pass: Optional[PrefillDelayerSinglePassExecutor],
+        prefill_delayer_single_pass: Optional[
+            Union[PrefillDelayerSinglePassExecutor, ATOMPrefillGatePass]
+        ],
         running_batch: ScheduleBatch,
     ) -> Tuple[Optional[ScheduleBatch], ScheduleBatch]:
         self.prefill_admission_no_token = False
@@ -4824,6 +4984,19 @@ class Scheduler(
             kv_awaiting_transfer=bool(self.disagg_prefill_transfer_queue),
         )
 
+        atom_gate = (
+            prefill_delayer_single_pass
+            if isinstance(prefill_delayer_single_pass, ATOMPrefillGatePass)
+            else None
+        )
+        if atom_gate is not None:
+            # What one step of this pass can admit, net of mixed decode rows.
+            atom_gate.set_prefill_budget(
+                adder.rem_input_tokens
+                if adder.rem_chunk_tokens is None
+                else min(adder.rem_input_tokens, adder.rem_chunk_tokens)
+            )
+
         # The request between two chunks: in chunked_reqs, not in waiting_queue.
         resumed_req = self.chunked_req
         if resumed_req is not None:
@@ -4835,7 +5008,13 @@ class Scheduler(
                 self.page_size,
                 processed_tokens=self.processed_tokens_counter,
             )
-            if adder.add_chunked_req(resumed_req) is None:
+            if atom_gate is not None and not atom_gate.negotiate_should_allow_prefill(
+                local_prefillable=True
+            ):
+                # The ATOM delayer holds partial prefills too: the chunk stays
+                # parked this pass (chunk_parked below), as when no budget fits it.
+                pass
+            elif adder.add_chunked_req(resumed_req) is None:
                 # Its last chunk is in this batch.
                 move([resumed_req], self.prefill_launched_reqs)
 
@@ -6268,6 +6447,9 @@ class Scheduler(
     def on_idle(self):
         """Idle housekeeping: guard, check, metrics, reset, sleep."""
         self.dp_attn_adapter.drop_sync_wait_carry()
+        if self.atom_prefill_delayer is not None:
+            # No batch ran: the next decision follows no step to time.
+            self.atom_prefill_delayer.notify_idle()
         self.deferred_responses.stream_released()
         # Flush any health-check signal deferred while the engine was busy.
         self.maybe_send_health_check_signal()

@@ -768,6 +768,10 @@ class Envs:
     # Internal/testing only - users should not need to change this.
     SGLANG_PREFILL_TILE_BUDGET_MODE = EnvStr("compact")
     SGLANG_PREFILL_DELAYER_MAX_PREFILL_BS_WINDOW_SIZE = EnvInt(16)
+    # --enable-atom-prefill-delayer: per-decision FIRE/HOLD debug logs, and the
+    # decisions between two aggregate stats logs (0 disables those).
+    SGLANG_ATOM_PREFILL_DELAYER_DEBUG = EnvBool(False)
+    SGLANG_ATOM_PREFILL_DELAYER_LOG_EVERY = EnvInt(1000)
     # UniBoost: estimated prefill cost per uncached prompt token, in microseconds.
     SGLANG_UNIBOOST_ALPHA_US_PER_TOKEN = EnvFloat(64.0)
 

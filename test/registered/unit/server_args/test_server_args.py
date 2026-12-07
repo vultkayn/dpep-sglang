@@ -106,6 +106,7 @@ from sglang.srt.arg_groups.speculative_hook import handle_speculative_decoding
 from sglang.srt.arg_groups.validation_hook import (
     check_pipeline_parallel_compat,
     check_two_batch_overlap,
+    disable_prefill_decode_interval_for_atom_delayer,
     validate_device_lora_backend,
 )
 from sglang.srt.configs.model_config import AttentionArch
@@ -914,6 +915,69 @@ class TestPrepareServerArgs(CustomTestCase):
             ServerArgs(
                 model_path="dummy", prefill_decode_interval_min_bs=-1
             ).resolve_once()
+
+    def test_atom_prefill_delayer(self):
+        args = ServerArgs(
+            model_path="dummy",
+            enable_atom_prefill_delayer=True,
+            atom_prefill_delayer_decode_interval=4,
+            atom_prefill_delayer_max_queue_ms=500.0,
+        )
+        args.resolve_once()
+        self.assertTrue(resolution_result(args, "enable_atom_prefill_delayer"))
+        self.assertEqual(
+            resolution_result(args, "atom_prefill_delayer_decode_interval"), 4
+        )
+
+        rejected = [
+            (dict(enable_prefill_delayer=True), "enable at most one"),
+            (dict(pp_size=2), "pipeline parallelism"),
+            (dict(dllm_algorithm="LowConfidence"), "diffusion LLMs"),
+            (dict(atom_prefill_delayer_target_fill=0.0), "target-fill"),
+            (dict(atom_prefill_delayer_target_fill=1.5), "target-fill"),
+            (dict(atom_prefill_delayer_stall_ticks=0), "stall-ticks"),
+            (dict(atom_prefill_delayer_ttft_max_ticks=0), "ttft-max-ticks"),
+            (dict(atom_prefill_delayer_kv_high_watermark=1.2), "kv-high-watermark"),
+            (
+                dict(atom_prefill_delayer_token_usage_low_watermark=-0.1),
+                "token-usage-low-watermark",
+            ),
+            (dict(atom_prefill_delayer_max_queue_ms=0.0), "max-queue-ms"),
+            (dict(atom_prefill_delayer_decode_interval=-1), "decode-interval"),
+        ]
+        for fields, message in rejected:
+            with self.subTest(**fields), self.assertRaisesRegex(ValueError, message):
+                ServerArgs(
+                    model_path="dummy", enable_atom_prefill_delayer=True, **fields
+                ).resolve_once()
+
+        # Without the flag its knobs are not checked.
+        ServerArgs(
+            model_path="dummy",
+            enable_prefill_delayer=True,
+            atom_prefill_delayer_stall_ticks=0,
+        ).resolve_once()
+
+    def test_atom_prefill_delayer_turns_off_the_prefill_decode_interval(self):
+        # Set by the user.
+        args = ServerArgs(
+            model_path="dummy",
+            enable_atom_prefill_delayer=True,
+            prefill_decode_interval=16,
+        )
+        disable_prefill_decode_interval_for_atom_delayer(args)
+        self.assertEqual(resolution_result(args, "prefill_decode_interval"), 0)
+
+        # Set by a model override (Qwen3-VL declares 22).
+        args = ServerArgs(model_path="dummy", enable_atom_prefill_delayer=True)
+        declare_resolution(args, "model_override", prefill_decode_interval=22)
+        disable_prefill_decode_interval_for_atom_delayer(args)
+        self.assertEqual(resolution_result(args, "prefill_decode_interval"), 0)
+
+        # Left alone without the ATOM delayer.
+        args = ServerArgs(model_path="dummy", prefill_decode_interval=16)
+        disable_prefill_decode_interval_for_atom_delayer(args)
+        self.assertEqual(resolution_result(args, "prefill_decode_interval"), 16)
 
     def test_sampling_mask_max_tokens(self):
         self.assertEqual(ServerArgs(model_path="dummy").sampling_mask_max_tokens, 4096)

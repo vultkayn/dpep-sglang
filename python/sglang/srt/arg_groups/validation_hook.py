@@ -993,6 +993,68 @@ def default_unset_prefill_decode_interval(server_args: Any):
         )
 
 
+def validate_atom_prefill_delayer(server_args: Any):
+    """--enable-atom-prefill-delayer: reject what the ported ATOM coalescer
+    cannot run with, and out-of-range knobs (ATOM clamps them; here they fail)."""
+    cfg = resolving_view(server_args)
+    if not cfg.enable_atom_prefill_delayer:
+        return
+    if cfg.enable_prefill_delayer:
+        raise ValueError(
+            "--enable-atom-prefill-delayer and --enable-prefill-delayer are "
+            "alternative prefill delayers; enable at most one."
+        )
+    if cfg.pp_size > 1:
+        raise ValueError(
+            "--enable-atom-prefill-delayer does not support pipeline parallelism."
+        )
+    if cfg.dllm_algorithm is not None:
+        raise ValueError(
+            "--enable-atom-prefill-delayer does not support diffusion LLMs "
+            "(--dllm-algorithm)."
+        )
+    if not 0.0 < cfg.atom_prefill_delayer_target_fill <= 1.0:
+        raise ValueError("--atom-prefill-delayer-target-fill must be in (0, 1].")
+    for name in ("ttft_max_ticks", "partial_max_ticks", "stall_ticks"):
+        if getattr(cfg, f"atom_prefill_delayer_{name}") < 1:
+            raise ValueError(
+                f"--atom-prefill-delayer-{name.replace('_', '-')} must be at least 1."
+            )
+    for name in ("kv_high_watermark", "token_usage_low_watermark"):
+        value = getattr(cfg, f"atom_prefill_delayer_{name}")
+        if value is not None and not 0.0 <= value <= 1.0:
+            raise ValueError(
+                f"--atom-prefill-delayer-{name.replace('_', '-')} must be in [0, 1]."
+            )
+    if (
+        cfg.atom_prefill_delayer_max_queue_ms is not None
+        and cfg.atom_prefill_delayer_max_queue_ms <= 0
+    ):
+        raise ValueError("--atom-prefill-delayer-max-queue-ms must be positive.")
+    if cfg.atom_prefill_delayer_decode_interval < 0:
+        raise ValueError("--atom-prefill-delayer-decode-interval must be non-negative.")
+
+
+def disable_prefill_decode_interval_for_atom_delayer(server_args: Any):
+    """The ATOM prefill delayer protects decode itself
+    (--atom-prefill-delayer-decode-interval): turn SGLang's interval off, the
+    user's or a model override's (Qwen3-VL picks 22), so the two cannot defer
+    the same passes."""
+    cfg = resolving_view(server_args)
+    if not cfg.enable_atom_prefill_delayer or not cfg.prefill_decode_interval:
+        return
+    logger.warning(
+        "--enable-atom-prefill-delayer sets --prefill-decode-interval %d to 0; "
+        "use --atom-prefill-delayer-decode-interval to protect decode passes.",
+        cfg.prefill_decode_interval,
+    )
+    declare_resolution(
+        server_args,
+        "atom_prefill_delayer_owns_decode_interval",
+        prefill_decode_interval=0,
+    )
+
+
 def validate_removed_options(server_args: Any):
     """Stop on a removed choice value or environment variable, naming what to use.
 

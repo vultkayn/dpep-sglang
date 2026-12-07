@@ -310,6 +310,73 @@ class Schedule(msgspec.Struct):
     ] = None
 
     # -------------------------------------------------------------------------
+    # ATOM prefill delayer (a port of AMD ATOM's prefill coalescer)
+    # -------------------------------------------------------------------------
+    enable_atom_prefill_delayer: A[
+        bool,
+        (
+            "Enable the port of AMD ATOM's prefill delayer, an alternative to "
+            "--enable-prefill-delayer. It holds prefill admission until the "
+            "accumulated prefill fills a worthwhile forward, aligns prefill "
+            "across data-parallel attention ranks, and optionally protects decode "
+            "passes after a prefill. It runs with data-parallel attention, or "
+            "without it when --atom-prefill-delayer-decode-interval is positive; "
+            "otherwise the flag has no effect. Not supported with pipeline "
+            "parallelism, diffusion LLMs or --enable-prefill-delayer."
+        ),
+    ] = False
+    atom_prefill_delayer_target_fill: A[
+        float,
+        (
+            "ATOM prefill delayer: release prefill once the pending prefill "
+            "tokens reach this fraction of what the prefillable ranks can admit "
+            "in one step. In (0, 1]."
+        ),
+    ] = 0.9
+    atom_prefill_delayer_ttft_max_ticks: A[
+        int,
+        "ATOM prefill delayer: release a held prefill after this many scheduler passes.",
+    ] = 200
+    atom_prefill_delayer_partial_max_ticks: A[
+        int,
+        (
+            "ATOM prefill delayer: release a held chunked prefill, which holds "
+            "KV, after this many scheduler passes."
+        ),
+    ] = 100
+    atom_prefill_delayer_stall_ticks: A[
+        int,
+        (
+            "ATOM prefill delayer: release an underfilled or unaligned prefill "
+            "after this many passes in which no rank's prefill work changed."
+        ),
+    ] = 10
+    atom_prefill_delayer_kv_high_watermark: A[
+        float,
+        "ATOM prefill delayer: release when a prefillable rank's KV usage reaches this fraction.",
+    ] = 0.9
+    atom_prefill_delayer_token_usage_low_watermark: A[
+        Optional[float],
+        "ATOM prefill delayer: release when a prefillable rank's KV usage is below this fraction. Unset disables it.",
+    ] = None
+    atom_prefill_delayer_max_queue_ms: A[
+        Optional[float],
+        (
+            "ATOM prefill delayer: release once the oldest waiting request "
+            "arrived this many ms ago. Unset disables it. Not a hard TTFT limit."
+        ),
+    ] = None
+    atom_prefill_delayer_decode_interval: A[
+        int,
+        (
+            "ATOM prefill delayer: decode passes to protect after a prefill-only "
+            "forward, synchronized across data-parallel attention ranks. Replaces "
+            "--prefill-decode-interval, which is set to 0 while the ATOM prefill "
+            "delayer runs. 0 disables it."
+        ),
+    ] = 0
+
+    # -------------------------------------------------------------------------
     # Min free slots delay (prefill refill batching)
     # -------------------------------------------------------------------------
     min_free_slots_delay: A[

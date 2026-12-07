@@ -100,7 +100,9 @@ def run_resolution_pipeline(server_args: Any) -> None:
     run_hook(handle_offload_compatibility, server_args)
     from sglang.srt.arg_groups.validation_hook import (
         default_unset_prefill_decode_interval,
+        disable_prefill_decode_interval_for_atom_delayer,
         handle_aux_hidden_state_capture,
+        validate_atom_prefill_delayer,
         validate_experimental_sgl_marlin,
         validate_prefill_decode_interval,
         validate_response_store,
@@ -109,6 +111,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
     )
 
     run_hook(validate_prefill_decode_interval, server_args)
+    run_hook(validate_atom_prefill_delayer, server_args)
     run_hook(validate_response_store, server_args)
     run_hook(validate_uocr_document_config, server_args)
     run_hook(validate_sampling_mask_max_tokens, server_args)
@@ -258,6 +261,8 @@ def run_resolution_pipeline(server_args: Any) -> None:
 
     run_hook(handle_model_specific_adjustments, server_args)
     run_hook(default_unset_prefill_decode_interval, server_args)
+    # After the model overrides, which may pick an interval (Qwen3-VL).
+    run_hook(disable_prefill_decode_interval_for_atom_delayer, server_args)
     # After the model overrides: Qwen4-Exp declares the PLE offload default there.
     run_hook(handle_offload_compatibility, server_args)
 
