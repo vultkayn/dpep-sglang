@@ -608,5 +608,9 @@ POSITIONAL_FIELD_ORDER = (
     "atom_prefill_delayer_token_usage_low_watermark",
     "atom_prefill_delayer_max_queue_ms",
     "atom_prefill_delayer_decode_interval",
+    "atom_prefill_delayer_disable_cost_balance",
+    "atom_prefill_delayer_balance_token_weight",
+    "atom_prefill_delayer_balance_slack",
+    "atom_prefill_delayer_balance_min_tokens",
 )
 # fmt: on

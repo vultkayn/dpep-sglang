@@ -46,6 +46,9 @@ layout needs:
   reduce still runs, as the broadcast of the leader's values.
 * The debug and stats-log switches are ``SGLANG_ATOM_PREFILL_DELAYER_DEBUG``
   and ``SGLANG_ATOM_PREFILL_DELAYER_LOG_EVERY``.
+* DP prefill cost balancing, which ATOM's scheduler runs on this delayer's
+  reduce (``exchange_prefill_costs``), is ported in
+  ``atom_prefill_cost_balance.py``.
 
 The rest of this docstring is ATOM's. Its "EngineCore" and ``ATOM_*``
 references describe ATOM's wiring; in SGLang the scheduler wires the delayer
@@ -172,11 +175,14 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass
-from typing import Callable, NamedTuple, Optional
+from typing import TYPE_CHECKING, Callable, NamedTuple, Optional
 
 import torch
 
 from sglang.srt.environ import envs
+
+if TYPE_CHECKING:
+    from sglang.srt.managers.atom_prefill_cost_balance import ATOMCostBalance
 
 logger = logging.getLogger(__name__)
 
@@ -1206,6 +1212,10 @@ class ATOMPrefillSignals:
     # decode steps until a running decode can finish; None without decode or
     # when this rank has waiting work (read only by a rank with neither)
     next_completion_steps: Optional[int]
+    # DP prefill cost balancing: the estimated cost of the chunk this rank would
+    # prefill with the given budget (ATOM's _estimate_prefill_chunk_cost).
+    # Called at negotiation by a prefillable rank; None without balancing.
+    prefill_cost: Optional[Callable[[int], float]] = None
 
 
 class ATOMPrefillGatePass:
@@ -1220,15 +1230,30 @@ class ATOMPrefillGatePass:
     HOLD parks the chunk too. ``finalize`` runs the collective as a rank without
     prefill when no call site was reached, so every pass on every rank runs it
     exactly once, the lockstep the delayer needs.
+
+    With DP prefill cost balancing (``balance``), a prefillable rank's estimated
+    chunk cost rides the collective, and a FIRE sets the pass's cost target
+    from every rank's cost, as ATOM's scheduler does after its decision.
     """
 
-    __slots__ = ("_decision", "_delayer", "_prefill_budget", "_signals")
+    __slots__ = ("_balance", "_decision", "_delayer", "_prefill_budget", "_signals")
 
-    def __init__(self, delayer: ATOMPrefillDelayer, signals: ATOMPrefillSignals):
+    def __init__(
+        self,
+        delayer: ATOMPrefillDelayer,
+        signals: ATOMPrefillSignals,
+        balance: Optional["ATOMCostBalance"] = None,
+    ):
         self._delayer = delayer
         self._signals = signals
+        self._balance = balance
         self._prefill_budget = 0
         self._decision: Optional[ATOMPrefillDecision] = None
+
+    @property
+    def balance(self) -> Optional["ATOMCostBalance"]:
+        """This pass's DP prefill cost balancing, None without it."""
+        return self._balance
 
     @property
     def decision(self) -> Optional[ATOMPrefillDecision]:
@@ -1247,6 +1272,14 @@ class ATOMPrefillGatePass:
             s = self._signals
             budget = self._prefill_budget
             pending = min(s.pending_tokens(budget), budget) if local_prefillable else 0
+            # Estimated whenever this rank can prefill, decode-protection window
+            # included: whether the delayer holds there depends on every rank.
+            balance = self._balance
+            cost = (
+                s.prefill_cost(budget)
+                if local_prefillable and balance is not None and s.prefill_cost
+                else 0.0
+            )
             self._decision = self._delayer.should_allow_prefill(
                 prefillable=local_prefillable,
                 pending_tokens=pending,
@@ -1254,11 +1287,14 @@ class ATOMPrefillGatePass:
                 kv_usage=s.kv_usage,
                 has_partial=s.has_partial,
                 oldest_waiting_age_ms=s.oldest_waiting_age_ms,
+                prefill_cost=cost,
                 waiting_requests=s.waiting_requests,
                 arrived_requests=s.arrived_requests,
                 next_completion_steps=s.next_completion_steps,
                 prefill_budget=budget,
             )
+            if self._decision.allow and balance is not None:
+                balance.set_target(self._delayer.rank_prefill_costs, own_cost=cost)
         return self._decision.allow
 
     def finalize(self, *, actual_prefill_bs: int) -> int:

@@ -928,6 +928,21 @@ class TestPrepareServerArgs(CustomTestCase):
         self.assertEqual(
             resolution_result(args, "atom_prefill_delayer_decode_interval"), 4
         )
+        # DP prefill cost balancing: on by default, ATOM's weight and slack, the
+        # floor left to the scheduler (a quarter of the chunk budget).
+        self.assertFalse(
+            resolution_result(args, "atom_prefill_delayer_disable_cost_balance")
+        )
+        self.assertEqual(
+            resolution_result(args, "atom_prefill_delayer_balance_token_weight"),
+            360000,
+        )
+        self.assertEqual(
+            resolution_result(args, "atom_prefill_delayer_balance_slack"), 0.1
+        )
+        self.assertIsNone(
+            resolution_result(args, "atom_prefill_delayer_balance_min_tokens")
+        )
 
         rejected = [
             (dict(enable_prefill_delayer=True), "enable at most one"),
@@ -944,6 +959,12 @@ class TestPrepareServerArgs(CustomTestCase):
             ),
             (dict(atom_prefill_delayer_max_queue_ms=0.0), "max-queue-ms"),
             (dict(atom_prefill_delayer_decode_interval=-1), "decode-interval"),
+            (
+                dict(atom_prefill_delayer_balance_token_weight=-1),
+                "balance-token-weight",
+            ),
+            (dict(atom_prefill_delayer_balance_slack=-0.1), "balance-slack"),
+            (dict(atom_prefill_delayer_balance_min_tokens=0), "balance-min-tokens"),
         ]
         for fields, message in rejected:
             with self.subTest(**fields), self.assertRaisesRegex(ValueError, message):

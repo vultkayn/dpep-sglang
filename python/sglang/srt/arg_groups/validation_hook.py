@@ -1033,6 +1033,17 @@ def validate_atom_prefill_delayer(server_args: Any):
         raise ValueError("--atom-prefill-delayer-max-queue-ms must be positive.")
     if cfg.atom_prefill_delayer_decode_interval < 0:
         raise ValueError("--atom-prefill-delayer-decode-interval must be non-negative.")
+    if cfg.atom_prefill_delayer_balance_token_weight < 0:
+        raise ValueError(
+            "--atom-prefill-delayer-balance-token-weight must be non-negative."
+        )
+    if cfg.atom_prefill_delayer_balance_slack < 0:
+        raise ValueError("--atom-prefill-delayer-balance-slack must be non-negative.")
+    if (
+        cfg.atom_prefill_delayer_balance_min_tokens is not None
+        and cfg.atom_prefill_delayer_balance_min_tokens < 1
+    ):
+        raise ValueError("--atom-prefill-delayer-balance-min-tokens must be at least 1.")
 
 
 def disable_prefill_decode_interval_for_atom_delayer(server_args: Any):

@@ -335,12 +335,13 @@ class TestExecutionNotice(CustomTestCase):
 
 
 class TestBuild(CustomTestCase):
-    def _make(self, *, world_rank=0, mode="null", **fields):
+    def _make(self, *, world_rank=0, mode="null", chunked_prefill_size=4096, **fields):
         with published_topology(ranks={"world_rank": world_rank}, **fields):
             from sglang.srt.runtime_context import get_parallel
 
             s = Scheduler.__new__(Scheduler)
             s.max_prefill_tokens = 8192
+            s.chunked_prefill_size = chunked_prefill_size
             group = SimpleNamespace(cpu_group=object(), device_group=None)
             with (
                 get_parallel().override(tp_group=group),
@@ -349,6 +350,7 @@ class TestBuild(CustomTestCase):
                     return_value=SimpleNamespace(disaggregation_mode=mode),
                 ),
             ):
+                self.scheduler = s
                 return s._build_atom_prefill_delayer(), group
 
     def test_dp_attention_rank(self):
@@ -508,6 +510,7 @@ class TestChunkHold(CustomTestCase):
         s = self._scheduler(chunk, [waiting])
         gate = Mock(spec=ATOMPrefillGatePass)
         gate.negotiate_should_allow_prefill.return_value = allow
+        gate.balance = None
         gate.__class__ = ATOMPrefillGatePass
         running_batch = ScheduleBatch(reqs=[])
         built = []

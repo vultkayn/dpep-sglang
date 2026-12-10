@@ -143,6 +143,11 @@ from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
 from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
 from sglang.srt.lora.lora_drainer import LoRADrainer
 from sglang.srt.lora.lora_overlap_loader import LoRAOverlapLoader
+from sglang.srt.managers.atom_prefill_cost_balance import (
+    ATOMCostBalancer,
+    chunk_cost,
+    cost_balanced_adder_class,
+)
 from sglang.srt.managers.atom_prefill_delayer import (
     ATOMPrefillDelayer,
     ATOMPrefillGatePass,
@@ -362,7 +367,12 @@ from sglang.srt.managers.utils import (
 from sglang.srt.mem_cache import kv_cache_builder
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.capacity import shares_memory
-from sglang.srt.mem_cache.common import checkpoint_kv_cache, storage_prefetch_end
+from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
+from sglang.srt.mem_cache.common import (
+    _req_radix_key,
+    checkpoint_kv_cache,
+    storage_prefetch_end,
+)
 from sglang.srt.mem_cache.events import KvEventLoraNames
 from sglang.srt.mem_cache.kv.alloc.demand import window_retirement
 from sglang.srt.mem_cache.kv.alloc.forward_steps import (
@@ -546,6 +556,8 @@ class Scheduler(
     _last_empty_schedule_decision: Optional[Tuple[int, ...]] = None
     # --enable-atom-prefill-delayer; set by init_schedule_policy.
     atom_prefill_delayer: Optional[ATOMPrefillDelayer] = None
+    # its DP prefill cost balancing; set with it
+    atom_cost_balancer: Optional[ATOMCostBalancer] = None
     _atom_arrived_requests: int = 0
 
     def __init__(
@@ -1603,6 +1615,7 @@ class Scheduler(
                 "attention unless --atom-prefill-delayer-decode-interval is positive."
             )
             return None
+        self.atom_cost_balancer = self._build_atom_cost_balancer(dp_size)
         return ATOMPrefillDelayer(
             dp_size=dp_size,
             # Spans every TP rank: a DP rank's leader reports for its TP ranks.
@@ -1616,8 +1629,35 @@ class Scheduler(
             token_usage_low_watermark=schedule.atom_prefill_delayer_token_usage_low_watermark,
             max_queue_ms=schedule.atom_prefill_delayer_max_queue_ms,
             prefill_decode_interval=schedule.atom_prefill_delayer_decode_interval,
+            # The chunk costs ride the delayer's reduce.
+            exchange_prefill_costs=self.atom_cost_balancer is not None,
             dp_rank=parallel.tp_rank // ranks_per_dp if dp_size > 1 else 0,
             is_leader=parallel.tp_rank % ranks_per_dp == 0,
+        )
+
+    def _build_atom_cost_balancer(self, dp_size: int) -> Optional[ATOMCostBalancer]:
+        """DP prefill cost balancing, on with data-parallel attention over more
+        than one rank as in ATOM, unless disabled. It cuts chunks, so it needs
+        chunked prefill."""
+        schedule = get_schedule()
+        if dp_size == 1 or schedule.atom_prefill_delayer_disable_cost_balance:
+            return None
+        if self.chunked_prefill_size is None:
+            logger.warning(
+                "The ATOM prefill delayer's DP prefill cost balancing needs chunked "
+                "prefill; running without it."
+            )
+            return None
+        cap_tokens = min(self.chunked_prefill_size, self.max_prefill_tokens)
+        min_tokens = schedule.atom_prefill_delayer_balance_min_tokens
+        if min_tokens is None:
+            # ATOM's floor is a quarter of its default batch budget (4096 of 16384).
+            min_tokens = max(1, cap_tokens // 4)
+        return ATOMCostBalancer(
+            token_weight=schedule.atom_prefill_delayer_balance_token_weight,
+            slack=schedule.atom_prefill_delayer_balance_slack,
+            min_tokens=min_tokens,
+            cap_tokens=cap_tokens,
         )
 
     def _atom_prefill_signals(self, running_batch: ScheduleBatch) -> ATOMPrefillSignals:
@@ -1649,7 +1689,63 @@ class Scheduler(
             waiting_requests=len(self.waiting_queue) + (chunked_req is not None),
             arrived_requests=arrived,
             next_completion_steps=next_completion_steps,
+            prefill_cost=(
+                self._atom_estimate_prefill_cost
+                if self.atom_cost_balancer is not None
+                else None
+            ),
         )
+
+    def _atom_estimate_prefill_cost(self, cap: int) -> float:
+        """The cost of the chunk this rank would prefill with ``cap`` tokens,
+        as ATOM's ``_estimate_prefill_chunk_cost``: the chunked request's rest
+        first, then waiting requests in queue order, each from where its
+        prefill would start. An estimate: admission may park or skip some."""
+        weight = self.atom_cost_balancer.token_weight
+        tokens, cost = 0, 0.0
+        chunked_req = self.chunked_req
+        if chunked_req is not None:
+            k = min(max(0, chunked_req.seqlen - chunked_req.prefix_len), cap)
+            if k > 0:
+                cost += chunk_cost(weight, chunked_req.prefix_len, k)
+                tokens += k
+        if tokens >= cap:
+            return cost
+        matched = self.policy.waiting_queue_prefix_matched(self.waiting_queue)
+        # ATOM scans at most max_num_seqs waiting requests.
+        for i, req in enumerate(self.waiting_queue):
+            if tokens >= cap or i >= self.max_running_requests:
+                break
+            start = (
+                req.num_matched_prefix_tokens
+                if matched
+                else self._atom_cached_prefix_len(req)
+            )
+            k = min(max(0, req.seqlen - start), cap - tokens)
+            if k > 0:
+                cost += chunk_cost(weight, start, k)
+                tokens += k
+        return cost
+
+    def _atom_cached_prefix_len(self, req: Req) -> int:
+        """Prompt tokens of ``req`` the prefix cache holds, on device or host:
+        where its prefill would start. A lookup only, as ATOM probes its block
+        manager: unlike ``match_kv_cache`` it adopts nothing into ``req``. Taking
+        0 instead would make a rank whose requests extend long cached contexts
+        look cheap."""
+        tree_cache = self.tree_cache
+        if (
+            tree_cache is None
+            or getattr(tree_cache, "disable", False)
+            or envs.SGLANG_RADIX_FORCE_MISS.get()
+        ):
+            return 0
+        token_ids = req.origin_input_ids + req.output_ids
+        max_len = req._compute_max_prefix_len(len(token_ids))
+        match = tree_cache.match_prefix(
+            MatchPrefixParams(key=_req_radix_key(tree_cache, req, token_ids, max_len))
+        )
+        return max(0, min(match.device_prefix_len + match.host_hit_length, max_len))
 
     def _atom_pending_prefill_tokens(self, cap: int) -> int:
         """Uncached prompt tokens of the chunk's rest and the waiting queue,
@@ -1764,6 +1860,7 @@ class Scheduler(
                 )
         # --enable-atom-prefill-delayer: the port of ATOM's prefill coalescer.
         self.atom_prefill_delayer = None
+        self.atom_cost_balancer = None
         # Requests queued since its previous decision.
         self._atom_arrived_requests = 0
         if get_schedule().enable_atom_prefill_delayer:
@@ -4773,7 +4870,13 @@ class Scheduler(
         elif self.atom_prefill_delayer is not None:
             # Duck-types the executor: PrefillAdder's call sites gate admission.
             prefill_delayer_single_pass = ATOMPrefillGatePass(
-                self.atom_prefill_delayer, self._atom_prefill_signals(running_batch)
+                self.atom_prefill_delayer,
+                self._atom_prefill_signals(running_batch),
+                balance=(
+                    self.atom_cost_balancer.begin_pass()
+                    if self.atom_cost_balancer is not None
+                    else None
+                ),
             )
 
         ret, running_batch = self._get_new_batch_prefill_raw(
@@ -4794,6 +4897,8 @@ class Scheduler(
             prefill_delayer_single_pass.finalize(
                 actual_prefill_bs=ret.batch_size() if ret is not None else 0
             )
+            if prefill_delayer_single_pass.balance is not None:
+                self.atom_cost_balancer.end_pass(prefill_delayer_single_pass.balance)
 
         return NextBatchPlan(batch_to_run=ret, running_batch=running_batch)
 
@@ -4963,7 +5068,16 @@ class Scheduler(
         else:
             prefill_tile_block_m = 64  # Fallback for non-Triton backends
 
-        adder = self.get_prefill_adder_class()(
+        atom_gate = (
+            prefill_delayer_single_pass
+            if isinstance(prefill_delayer_single_pass, ATOMPrefillGatePass)
+            else None
+        )
+        atom_balance = atom_gate.balance if atom_gate is not None else None
+        adder_class = self.get_prefill_adder_class()
+        if atom_balance is not None:
+            adder_class = cost_balanced_adder_class(adder_class)
+        adder = adder_class(
             self.page_size,
             self.tree_cache,
             self.token_to_kv_pool_allocator,
@@ -4983,12 +5097,10 @@ class Scheduler(
             request_retirer=self.request_retirer,
             kv_awaiting_transfer=bool(self.disagg_prefill_transfer_queue),
         )
+        if atom_balance is not None:
+            # DP prefill cost balancing sizes this pass's chunks.
+            adder.atom_balance = atom_balance
 
-        atom_gate = (
-            prefill_delayer_single_pass
-            if isinstance(prefill_delayer_single_pass, ATOMPrefillGatePass)
-            else None
-        )
         if atom_gate is not None:
             # What one step of this pass can admit, net of mixed decode rows.
             atom_gate.set_prefill_budget(

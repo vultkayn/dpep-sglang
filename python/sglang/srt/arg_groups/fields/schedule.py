@@ -375,6 +375,42 @@ class Schedule(msgspec.Struct):
             "delayer runs. 0 disables it."
         ),
     ] = 0
+    atom_prefill_delayer_disable_cost_balance: A[
+        bool,
+        (
+            "ATOM prefill delayer: disable DP prefill cost balancing. With "
+            "data-parallel attention over more than one rank and chunked prefill, "
+            "the ranks exchange the estimated cost of their next prefill chunk, "
+            "and a rank above the common target cuts its chunk, since the step "
+            "lasts as long as its costliest rank."
+        ),
+    ] = False
+    atom_prefill_delayer_balance_token_weight: A[
+        int,
+        (
+            "ATOM prefill delayer, DP prefill cost balancing: the per-token weight "
+            "w of a chunk's cost, k * (w + start + k / 2) for k new tokens after "
+            "start cached ones; the context a new token attends costs 1 per token. "
+            "The default is ATOM's; measure it for the model and hardware (the "
+            "ratio of a chunk's per-token cost to its per-token-per-context cost)."
+        ),
+    ] = 360000
+    atom_prefill_delayer_balance_slack: A[
+        float,
+        (
+            "ATOM prefill delayer, DP prefill cost balancing: the step's cost "
+            "target is the costliest rank's chunk, lowered to (1 + slack) times "
+            "the mean over the ranks that prefill."
+        ),
+    ] = 0.1
+    atom_prefill_delayer_balance_min_tokens: A[
+        Optional[int],
+        (
+            "ATOM prefill delayer, DP prefill cost balancing: never cut a step's "
+            "prefill below this many new tokens. Unset: a quarter of the chunk "
+            "budget, ATOM's ratio (4096 of its default 16384)."
+        ),
+    ] = None
 
     # -------------------------------------------------------------------------
     # Min free slots delay (prefill refill batching)
