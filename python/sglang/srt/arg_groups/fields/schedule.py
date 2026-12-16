@@ -388,9 +388,10 @@ class Schedule(msgspec.Struct):
     atom_prefill_delayer_balance_token_weight: A[
         int,
         (
-            "ATOM prefill delayer, DP prefill cost balancing: the per-token weight "
-            "w of a chunk's cost, k * (w + start + k / 2) for k new tokens after "
-            "start cached ones; the context a new token attends costs 1 per token. "
+            "ATOM prefill delayer, DP prefill cost balancing and cost gate: the "
+            "per-token weight w of a chunk's cost, k * (w + start + k / 2) for k new "
+            "tokens after start cached ones; the context a new token attends costs 1 "
+            "per token. "
             "The default is ATOM's; measure it for the model and hardware (the "
             "ratio of a chunk's per-token cost to its per-token-per-context cost)."
         ),
@@ -411,6 +412,23 @@ class Schedule(msgspec.Struct):
             "budget, ATOM's ratio (4096 of its default 16384)."
         ),
     ] = None
+    atom_prefill_delayer_cost_gate: A[
+        str,
+        Arg(
+            help=(
+                "ATOM prefill delayer: the cost gate. While a rank without prefill "
+                "work cannot get any within the hold's limit, it releases a prefill "
+                "held for alignment once waiting longer costs the waiting requests "
+                "more than the decode stall an aligned prefill would save, from "
+                "measured step times. 'auto' is ATOM's rule: on with DP prefill cost "
+                "balancing. 'on' also runs it without balancing: the ranks then "
+                "exchange their chunk costs for the gate alone and cut no chunk. "
+                "'off' disables it. It needs data-parallel attention over more than "
+                "one rank and chunked prefill."
+            ),
+            choices=["auto", "on", "off"],
+        ),
+    ] = "auto"
 
     # -------------------------------------------------------------------------
     # Min free slots delay (prefill refill batching)

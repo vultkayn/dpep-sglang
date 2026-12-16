@@ -8,7 +8,8 @@ Cases ported from ATOM's tests/test_prefill_cost_balance.py (d4330b2) keep its
 numbers: with weight 0 a chunk of k new tokens after `start` cached ones costs
 k * (start + k / 2), so 64 tokens from position 0 cost 2048. The rest test the
 SGLang wiring: the adder mixin (its dry run, the narrowed budget, the stop),
-the gate pass, the scheduler's estimate, and two DP ranks in lockstep.
+the gate pass, the scheduler's estimate, how it builds the balancer and the cost
+gate, which reads the same costs, and two DP ranks in lockstep.
 """
 
 import math
@@ -238,7 +239,9 @@ class _AdderCase(CustomTestCase):
         self.tree_cache = _tree_cache()
 
     def adder(self, *, chunk=64, gate=None, balance=None, available=100_000):
-        cls = PrefillAdder if balance is None else cost_balanced_adder_class(PrefillAdder)
+        cls = (
+            PrefillAdder if balance is None else cost_balanced_adder_class(PrefillAdder)
+        )
         batch = MagicMock()
         batch.reqs = []
         adder = cls(
@@ -313,7 +316,10 @@ class TestBalancedAdmission(_AdderCase):
         self.assertEqual(balanced.can_run_list[0].extend_end, 39)
         self.assertEqual(plain.can_run_list[0].extend_end, 39)
         self.assertEqual(
-            (balanced.memory_budget.total_offset, balanced.memory_budget.current_offset),
+            (
+                balanced.memory_budget.total_offset,
+                balanced.memory_budget.current_offset,
+            ),
             (plain.memory_budget.total_offset, plain.memory_budget.current_offset),
         )
 
@@ -494,7 +500,9 @@ class TestGatePassCosts(CustomTestCase):
         gate.set_prefill_budget(64)
         # The peers have nothing to prefill but are reachable: wait for them.
         with patch("torch.distributed.all_reduce", _Recorder()):
-            self.assertFalse(gate.negotiate_should_allow_prefill(local_prefillable=True))
+            self.assertFalse(
+                gate.negotiate_should_allow_prefill(local_prefillable=True)
+            )
         self.assertFalse(balance.active)
 
     def test_a_failed_reduce_balances_nothing(self):
@@ -509,17 +517,27 @@ class TestGatePassCosts(CustomTestCase):
         self.assertEqual(delayer.rank_prefill_costs, [])
         self.assertFalse(balance.active)
 
-    def test_without_a_balance_no_cost_is_estimated(self):
+    def test_without_a_balance_the_cost_rides_the_reduce_and_sets_no_target(self):
+        # The cost gate alone: exchanged costs, nothing to cut.
         delayer = _cost_delayer()
-        asked = []
-        gate = ATOMPrefillGatePass(
-            delayer, _signals(prefill_cost=lambda cap: asked.append(cap) or 1.0)
+        gate = ATOMPrefillGatePass(delayer, _signals(prefill_cost=lambda cap: 2048.0))
+        gate.set_prefill_budget(64)
+        reduce = _Recorder({_FIXED_SLOTS + 1: 512})
+        with patch("torch.distributed.all_reduce", reduce):
+            self.assertTrue(gate.negotiate_should_allow_prefill(local_prefillable=True))
+        self.assertEqual(reduce.contributed[0][_FIXED_SLOTS], 2048)
+        self.assertEqual(delayer.rank_prefill_costs[:2], [2048.0, 512.0])
+        self.assertIsNone(gate.balance)
+
+    def test_without_an_estimator_no_cost_is_reported(self):
+        delayer = ATOMPrefillDelayer(
+            dp_size=8, cpu_group=object(), max_num_batched_tokens=64
         )
+        gate = ATOMPrefillGatePass(delayer, _signals())
         gate.set_prefill_budget(64)
         with patch("torch.distributed.all_reduce", _Recorder()):
-            gate.negotiate_should_allow_prefill(local_prefillable=True)
-        self.assertEqual(asked, [])
-        self.assertIsNone(gate.balance)
+            self.assertTrue(gate.negotiate_should_allow_prefill(local_prefillable=True))
+        self.assertEqual(delayer.rank_prefill_costs, [])
 
 
 # ---------------------------------------------------------------------------
@@ -567,9 +585,8 @@ class _TreeCache:
 
 def _estimating_scheduler(*, waiting=(), chunked=None, matched=False, tree_cache=None):
     s = Scheduler.__new__(Scheduler)
-    s.atom_cost_balancer = ATOMCostBalancer(
-        token_weight=10, slack=0.1, min_tokens=1, cap_tokens=4096
-    )
+    # No balancer: the cost gate needs the estimate without one too.
+    s.atom_cost_token_weight = 10
     s.waiting_queue = list(waiting)
     s.chunked_reqs = [chunked] if chunked is not None else []
     s.policy = SimpleNamespace(waiting_queue_prefix_matched=lambda queue: matched)
@@ -588,8 +605,10 @@ class TestEstimate(CustomTestCase):
             tree_cache=tree_cache,
         )
         cost = s._atom_estimate_prefill_cost(2000)
-        expected = chunk_cost(10, 4500, 500) + chunk_cost(10, 8000, 1000) + chunk_cost(
-            10, 0, 500
+        expected = (
+            chunk_cost(10, 4500, 500)
+            + chunk_cost(10, 8000, 1000)
+            + chunk_cost(10, 0, 500)
         )
         self.assertEqual(cost, expected)
         self.assertEqual([k.limit for k in tree_cache.keys], [8999, 2999])
@@ -635,14 +654,18 @@ class TestEstimate(CustomTestCase):
                     self.assertEqual(s._atom_cached_prefix_len(_Req(100)), 0)
 
 
-class TestBuildBalancer(CustomTestCase):
-    def _make(self, *, chunked_prefill_size=4096, world_rank=0, **fields):
+class _BuildCase(CustomTestCase):
+    def _make(
+        self, *, chunked_prefill_size=4096, world_rank=0, enable_overlap=True, **fields
+    ):
         with published_topology(ranks={"world_rank": world_rank}, **fields):
             from sglang.srt.runtime_context import get_parallel
 
             s = Scheduler.__new__(Scheduler)
             s.max_prefill_tokens = 16384
             s.chunked_prefill_size = chunked_prefill_size
+            s.enable_overlap = enable_overlap
+            self.scheduler = s
             group = SimpleNamespace(cpu_group=object(), device_group=None)
             with (
                 get_parallel().override(tp_group=group),
@@ -654,6 +677,8 @@ class TestBuildBalancer(CustomTestCase):
                 delayer = s._build_atom_prefill_delayer()
             return delayer, s.atom_cost_balancer
 
+
+class TestBuildBalancer(_BuildCase):
     def test_on_with_dp_attention_and_its_costs_ride_the_reduce(self):
         delayer, balancer = self._make(tp_size=4, attn_dp_size=4)
         self.assertEqual(delayer._cost_slots, 4)
@@ -677,7 +702,11 @@ class TestBuildBalancer(CustomTestCase):
 
     def test_off(self):
         cases = [
-            dict(tp_size=4, attn_dp_size=4, atom_prefill_delayer_disable_cost_balance=True),
+            dict(
+                tp_size=4,
+                attn_dp_size=4,
+                atom_prefill_delayer_disable_cost_balance=True,
+            ),
             dict(tp_size=2, atom_prefill_delayer_decode_interval=4),
         ]
         for fields in cases:
@@ -691,6 +720,109 @@ class TestBuildBalancer(CustomTestCase):
             )
         self.assertIsNone(balancer)
         self.assertEqual(delayer._cost_slots, 0)
+
+
+class TestBuildCostGate(_BuildCase):
+    """--atom-prefill-delayer-cost-gate, and what it exchanges and times."""
+
+    def test_modes_with_and_without_balancing(self):
+        # (mode, balancing) -> (gate, costs exchanged)
+        cases = {
+            ("auto", True): (True, True),
+            ("auto", False): (False, False),
+            ("on", True): (True, True),
+            ("on", False): (True, True),
+            ("off", True): (False, True),
+            ("off", False): (False, False),
+        }
+        for (mode, balancing), (gate, exchanged) in cases.items():
+            with self.subTest(mode=mode, balancing=balancing):
+                delayer, balancer = self._make(
+                    tp_size=4,
+                    attn_dp_size=4,
+                    atom_prefill_delayer_cost_gate=mode,
+                    atom_prefill_delayer_disable_cost_balance=not balancing,
+                    atom_prefill_delayer_balance_token_weight=5000,
+                )
+                self.assertEqual(delayer._cost_gate, gate)
+                self.assertEqual(delayer._cost_slots, 4 if exchanged else 0)
+                # Chunks are cut by a balancer only.
+                self.assertEqual(balancer is not None, balancing)
+                self.assertEqual(
+                    self.scheduler.atom_cost_token_weight, 5000 if exchanged else None
+                )
+
+    def test_auto_is_the_default(self):
+        delayer, _ = self._make(tp_size=4, attn_dp_size=4)
+        self.assertTrue(delayer._cost_gate)
+
+    def test_the_signals_carry_an_estimator_when_costs_are_exchanged(self):
+        running = SimpleNamespace(
+            is_empty=lambda: False, is_prefill_only=False, batch_size=lambda: 3
+        )
+        for mode, exchanged in (("on", True), ("off", False)):
+            with self.subTest(mode=mode):
+                delayer, _ = self._make(
+                    tp_size=4,
+                    attn_dp_size=4,
+                    atom_prefill_delayer_cost_gate=mode,
+                    atom_prefill_delayer_disable_cost_balance=True,
+                    atom_prefill_delayer_balance_token_weight=10,
+                )
+                s = self.scheduler
+                s.atom_prefill_delayer = delayer
+                s.waiting_queue = [_Req(100)]
+                s.chunked_reqs = []
+                s.policy = SimpleNamespace(waiting_queue_prefix_matched=lambda q: False)
+                s.tree_cache = None
+                s.max_running_requests = 64
+                s.pool_stats_observer = SimpleNamespace(
+                    get_pool_stats=lambda: SimpleNamespace(
+                        get_max_pool_usage=lambda: 0.5
+                    )
+                )
+                signals = s._atom_prefill_signals(running)
+                if exchanged:
+                    self.assertEqual(signals.prefill_cost(64), chunk_cost(10, 0, 64))
+                else:
+                    self.assertIsNone(signals.prefill_cost)
+
+    def test_on_is_ignored_with_a_warning_where_it_cannot_run(self):
+        cases = [
+            dict(tp_size=2, atom_prefill_delayer_decode_interval=4),
+            dict(tp_size=4, attn_dp_size=4, chunked_prefill_size=None),
+        ]
+        for fields in cases:
+            with self.subTest(**fields):
+                with self.assertLogs(
+                    "sglang.srt.managers.scheduler", "WARNING"
+                ) as logs:
+                    delayer, _ = self._make(
+                        atom_prefill_delayer_cost_gate="on", **fields
+                    )
+                self.assertIn("cost-gate", "".join(logs.output))
+                self.assertFalse(delayer._cost_gate)
+                self.assertEqual(delayer._cost_slots, 0)
+
+    def test_steps_are_timed_one_decision_late_under_overlap(self):
+        for enable_overlap, lag in ((True, 1), (False, 0)):
+            with self.subTest(enable_overlap=enable_overlap):
+                delayer, _ = self._make(
+                    tp_size=4, attn_dp_size=4, enable_overlap=enable_overlap
+                )
+                self.assertEqual(delayer._step_lag, lag)
+
+    def test_warns_when_the_overlap_loop_waits_unevenly(self):
+        with (
+            patch(
+                "sglang.srt.managers.scheduler.envs."
+                "SGLANG_DISABLE_OVERLAP_AFTER_PREFILL.get",
+                return_value=True,
+            ),
+            self.assertLogs("sglang.srt.managers.scheduler", "WARNING") as logs,
+        ):
+            self._make(tp_size=4, attn_dp_size=4)
+        self.assertIn("mistimes", "".join(logs.output))
 
 
 class _Queue(list):
@@ -789,7 +921,9 @@ class _CpuGroup:
             except Exception as e:  # noqa: BLE001 - reported by the test
                 errors[rank] = e
 
-        threads = [threading.Thread(target=target, args=(r,)) for r in range(len(steps))]
+        threads = [
+            threading.Thread(target=target, args=(r,)) for r in range(len(steps))
+        ]
         for t in threads:
             t.start()
         for t in threads:

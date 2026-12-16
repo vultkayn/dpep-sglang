@@ -5,9 +5,11 @@ The decision logic is ATOM's and is tested by the ported
 This file tests what the port adds: the leader-only reduce over SGLang's TP
 group, the DP rank argument, the per-pass gate the scheduler hands to
 ``PrefillAdder``, the scheduler's signals and execution notice, holding a
-chunked request, and two DP ranks staying in lockstep.
+chunked request, the cost gate's step times under SGLang's event loops, and DP
+ranks staying in lockstep.
 """
 
+import random
 import threading
 import unittest
 from types import SimpleNamespace
@@ -25,6 +27,7 @@ from sglang.test.test_utils import (
 maybe_stub_sgl_kernel()
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.managers.atom_prefill_cost_balance import chunk_cost
 from sglang.srt.managers.atom_prefill_delayer import (
     _FIXED_SLOTS,
     ATOMPrefillDelayer,
@@ -342,6 +345,7 @@ class TestBuild(CustomTestCase):
             s = Scheduler.__new__(Scheduler)
             s.max_prefill_tokens = 8192
             s.chunked_prefill_size = chunked_prefill_size
+            s.enable_overlap = True
             group = SimpleNamespace(cpu_group=object(), device_group=None)
             with (
                 get_parallel().override(tp_group=group),
@@ -603,10 +607,13 @@ class _CpuGroup:
 
 
 class _DecodingBatch:
-    """Decoding requests that each finish within a few steps."""
+    """Decoding requests that by default each finish within a few steps."""
 
-    def __init__(self, num_reqs: int):
-        self.reqs = [_req(1, max_new_tokens=8, output_len=4) for _ in range(num_reqs)]
+    def __init__(self, num_reqs: int, max_new_tokens: int = 8):
+        self.reqs = [
+            _req(1, max_new_tokens=max_new_tokens, output_len=4)
+            for _ in range(num_reqs)
+        ]
         self.forward_mode = SimpleNamespace(
             is_extend=lambda: False, is_extend_without_speculative=lambda: False
         )
@@ -704,9 +711,13 @@ class TestTwoDpRanks(CustomTestCase):
             for d, w in zip(self.delayers, waiting)
         ]
 
-    def _pass(self, ranks, running=(4, 4)):
+    def _pass(self, ranks, running=(4, 4), max_new_tokens=8):
         steps = [
-            (lambda s=s, n=n: s.get_next_batch_to_run(_DecodingBatch(n), None))
+            (
+                lambda s=s, n=n: s.get_next_batch_to_run(
+                    _DecodingBatch(n, max_new_tokens), None
+                )
+            )
             for s, n in zip(ranks, running)
         ]
         self.assertEqual(self.group.run(steps), [None, None])
@@ -745,6 +756,286 @@ class TestTwoDpRanks(CustomTestCase):
         self._pass(ranks)
         self.assertEqual([s.admitted for s in ranks], [[1], []])
         self.assertEqual([d._decode_interval_remaining for d in self.delayers], [1, 1])
+
+    def _time_then_wait_for_a_straggler(self, **kw):
+        """Overlapped passes that time decode and prefill steps, each rank on a
+        clock of its own, then a request on rank 0 alone while rank 1 decodes
+        far past the TTFT bound."""
+        ranks = self._ranks(waiting=(0, 0), step_lag=1, **kw)
+        clocks = [_Clock(1000.0), _Clock(7.0)]
+        for s, d, clock in zip(ranks, self.delayers, clocks):
+            d._clock = clock
+            s.tree_cache = None
+            s.atom_cost_token_weight = 10 if d._cost_slots else None
+
+        def run_pass(seconds):
+            # After the decisions, the loop waits for the previous pass's batch.
+            # Rank 1's clock reads 10% more.
+            self._pass(ranks, max_new_tokens=1000)
+            clocks[0].now += seconds
+            clocks[1].now += seconds * 1.1
+
+        run_pass(1e-4)  # nothing launched before it
+        for _ in range(4):
+            run_pass(0.010)
+        for s in ranks:
+            s.waiting_queue = [_req(1000)]
+        run_pass(0.010)  # launches the aligned prefill
+        self.assertEqual([s.admitted for s in ranks], [[1], [1]])
+        run_pass(0.050)  # waits for it
+        run_pass(0.010)
+        ranks[0].waiting_queue = [_req(1000)]
+        run_pass(0.010)
+        return ranks
+
+    def test_the_cost_gate_releases_an_unreachable_straggler_on_both_ranks(self):
+        # Without balancing: the costs are exchanged for the gate alone.
+        ranks = self._time_then_wait_for_a_straggler(
+            exchange_prefill_costs=True, cost_gate=True
+        )
+        self.assertEqual([s.atom_cost_balancer for s in ranks], [None, None])
+        for d, scale in zip(self.delayers, (1.0, 1.1)):
+            self.assertAlmostEqual(d._decode_tick_us, 10_000 * scale, delta=1)
+            self.assertAlmostEqual(
+                d._prefill_ps_per_cost * chunk_cost(10, 0, 1000) / 1e12,
+                0.050 * scale,
+                delta=1e-6,
+            )
+        # Nothing arrives on rank 1, so no wait can pay off.
+        self.assertEqual([d._stat_fire_cost for d in self.delayers], [1, 1])
+        self.assertEqual([s.admitted for s in ranks], [[1, 1], [1]])
+
+    def test_without_the_cost_gate_the_straggler_is_waited_for(self):
+        ranks = self._time_then_wait_for_a_straggler()
+        self.assertEqual([s.admitted for s in ranks], [[1], [1]])
+        self.assertEqual([d._hold_ticks for d in self.delayers], [1, 1])
+
+
+# ---------------------------------------------------------------------------
+# The cost gate's step times
+# ---------------------------------------------------------------------------
+
+
+class _Clock:
+    def __init__(self, now=0.0):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+
+def _peer(slots):
+    """all_reduce stand-in adding one more rank's (slot -> value)."""
+
+    def reduce(tensor, op=None, group=None):
+        for slot, value in slots.items():
+            tensor[slot] += value
+
+    return reduce
+
+
+class _LaunchedBatch:
+    def __init__(self, seconds):
+        self.seconds = seconds
+        self.end = None
+
+    def copy(self):
+        return self
+
+
+class TestStepTimes(CustomTestCase):
+    """Decode steps of 10 ms and prefill steps of 50 ms on a simulated device,
+    driven by the scheduler's real event loops."""
+
+    DECODE_S, PREFILL_S, COST = 0.010, 0.050, 200_000_000
+
+    def _run_loop(self, loop, step_lag, *, passes=60, idle=range(0)):
+        clock, device_free = _Clock(), 0.0
+        delayer = _delayer(
+            dp_size=2,
+            cpu_group=object(),
+            exchange_prefill_costs=True,
+            cost_gate=True,
+            step_lag=step_lag,
+            clock=clock,
+        )
+        s = Scheduler.__new__(Scheduler)
+        s.gracefully_exit = False
+        s.pause_state = SimpleNamespace(paused=False)
+        s.last_batch = s.running_batch = None
+        s.is_generation = False
+        s.enable_unified_memory = False
+        for name in (
+            "increment_scheduler_iterations",
+            "tick_elastic_scale",
+            "ingest_requests",
+            "invariant_checker",
+            "_apply_war_barrier",
+            "launch_batch_sample_if_needed",
+        ):
+            setattr(s, name, Mock())
+        s.should_process_last_batch_early = lambda last_batch: False
+        count = 0
+
+        def get_next_batch_to_run(running_batch, last_batch):
+            nonlocal count
+            i, count = count, count + 1
+            s.gracefully_exit = count == passes
+            clock.now += 1e-5  # planning
+            full = i % 7 == 5 and i not in idle
+            # The overlap loop's first pass without work still counts the decode
+            # whose last results are in flight.
+            in_flight = step_lag and i == idle.start
+            decoding = 4 if i not in idle or in_flight else 0
+            with patch(
+                "torch.distributed.all_reduce",
+                _peer(
+                    {
+                        PREFILLABLE: full,
+                        PENDING: 8192 * full,
+                        PREFILL_BUDGET: 8192 * full,
+                    }
+                ),
+            ):
+                allow = delayer.should_allow_prefill(
+                    prefillable=full,
+                    pending_tokens=8192 * full,
+                    running_decode_batch=decoding,
+                    prefill_cost=self.COST * full,
+                    waiting_requests=int(full),
+                    next_completion_steps=4,
+                    prefill_budget=8192,
+                ).allow
+            batch = None
+            if full:
+                self.assertTrue(allow)
+                delayer.notify_prefill_executed(8192)
+                batch = _LaunchedBatch(self.PREFILL_S)
+            elif i not in idle:
+                batch = _LaunchedBatch(self.DECODE_S)
+            return SimpleNamespace(batch_to_run=batch, running_batch=None)
+
+        def run_batch(batch):
+            nonlocal device_free
+            device_free = max(device_free, clock.now) + batch.seconds
+            batch.end = device_free
+
+        def process_batch_result(batch, result):
+            clock.now = max(clock.now, batch.end)
+
+        def on_idle():
+            delayer.notify_idle()
+            clock.now += 100.0
+
+        s.get_next_batch_to_run = get_next_batch_to_run
+        s.run_batch = run_batch
+        s.process_batch_result = process_batch_result
+        s.on_idle = on_idle
+        loop(s)
+        self.assertEqual(count, passes)
+        return (
+            delayer._decode_tick_us / 1e6,
+            delayer._prefill_ps_per_cost * self.COST / 1e12,
+        )
+
+    def _assert_times(self, times, decode_s, prefill_s):
+        self.assertAlmostEqual(times[0], decode_s, delta=2e-4)
+        self.assertAlmostEqual(times[1], prefill_s, delta=2e-4)
+
+    def test_the_overlap_loop_times_a_step_one_decision_late(self):
+        times = self._run_loop(Scheduler.event_loop_overlap, step_lag=1)
+        self._assert_times(times, self.DECODE_S, self.PREFILL_S)
+
+    def test_atoms_attribution_misses_the_prefill_under_overlap(self):
+        # Why the lag exists: the prefill is given the decode step before it,
+        # and the decode step after it the prefill's time.
+        decode_s, prefill_s = self._run_loop(Scheduler.event_loop_overlap, step_lag=0)
+        self.assertAlmostEqual(prefill_s, self.DECODE_S, delta=2e-4)
+        self.assertGreater(decode_s, 1.2 * self.DECODE_S)
+
+    def test_the_normal_loop_times_a_step_at_the_next_decision(self):
+        times = self._run_loop(Scheduler.event_loop_normal, step_lag=0)
+        self._assert_times(times, self.DECODE_S, self.PREFILL_S)
+
+    def test_an_idle_spell_is_timed_as_no_step(self):
+        for loop, lag in (
+            (Scheduler.event_loop_overlap, 1),
+            (Scheduler.event_loop_normal, 0),
+        ):
+            with self.subTest(loop=loop.__name__):
+                # Ends soon after the spell: the averages have no time to recover.
+                times = self._run_loop(loop, lag, idle=range(52, 57))
+                self._assert_times(times, self.DECODE_S, self.PREFILL_S)
+
+    def test_negative_lag_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "step_lag"):
+            _delayer(step_lag=-1)
+
+
+class TestCostGateLockstep(CustomTestCase):
+    def test_ranks_on_their_own_clocks_decide_alike(self):
+        """Step times, arrival rates and queues differ between the ranks; every
+        rank still takes the same decision, for the same reason, every pass."""
+        world_size, passes = 3, 400
+        group = _CpuGroup(world_size)
+        clocks = [_Clock(1000.0 * r) for r in range(world_size)]
+        delayers = [
+            _delayer(
+                dp_size=world_size,
+                cpu_group=object(),
+                dp_rank=r,
+                exchange_prefill_costs=True,
+                cost_gate=True,
+                step_lag=1,
+                clock=clocks[r],
+                stall_ticks=20,
+            )
+            for r in range(world_size)
+        ]
+        traces = [[] for _ in range(world_size)]
+
+        def run(rank):
+            rng, d = random.Random(rank), delayers[rank]
+            waiting = 0
+            for i in range(passes):
+                clocks[rank].now += rng.uniform(0.001, 0.02) * (rank + 1)
+                if i % 150 == 149:
+                    d.notify_idle()
+                # Requests wait until a decision releases them.
+                arrived = int(rng.random() < 0.1)
+                waiting += arrived
+                decision = d.should_allow_prefill(
+                    prefillable=waiting > 0,
+                    pending_tokens=min(3000 * waiting, 8192),
+                    running_decode_batch=rng.randint(1, 8),
+                    kv_usage=0.5,
+                    prefill_cost=rng.uniform(0.5, 1.0) * 10**9 if waiting else 0,
+                    waiting_requests=waiting,
+                    arrived_requests=arrived,
+                    next_completion_steps=rng.choice([None, 3, 10_000]),
+                    prefill_budget=8192,
+                )
+                if decision.allow and waiting:
+                    waiting = 0
+                    d.notify_prefill_executed(100)
+                stats = tuple(
+                    getattr(d, name)
+                    for name in d.__slots__
+                    if name.startswith("_stat_")
+                )
+                traces[rank].append(
+                    (decision, d._hold_ticks, d._stall_count, d._hold_cost_us, stats)
+                )
+
+        with patch("torch.distributed.all_reduce", side_effect=group.all_reduce):
+            errors = group.run([lambda r=r: run(r) for r in range(world_size)])
+        self.assertEqual(errors, [None] * world_size)
+        self.assertEqual(len(traces[0]), passes)
+        self.assertEqual(traces[0], traces[1])
+        self.assertEqual(traces[0], traces[2])
+        self.assertGreater(delayers[0]._stat_fire_cost, 0)
+        self.assertGreater(delayers[0]._stat_hold, 0)
+        self.assertEqual(len({d._decode_tick_us for d in delayers}), world_size)
 
 
 if __name__ == "__main__":

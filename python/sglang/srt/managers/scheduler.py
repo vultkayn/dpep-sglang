@@ -366,8 +366,8 @@ from sglang.srt.managers.utils import (
 )
 from sglang.srt.mem_cache import kv_cache_builder
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
-from sglang.srt.mem_cache.capacity import shares_memory
 from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
+from sglang.srt.mem_cache.capacity import shares_memory
 from sglang.srt.mem_cache.common import (
     _req_radix_key,
     checkpoint_kv_cache,
@@ -558,6 +558,9 @@ class Scheduler(
     atom_prefill_delayer: Optional[ATOMPrefillDelayer] = None
     # its DP prefill cost balancing; set with it
     atom_cost_balancer: Optional[ATOMCostBalancer] = None
+    # per-token weight of the chunk costs its ranks exchange, for the balancing,
+    # the cost gate or both; None when they exchange none
+    atom_cost_token_weight: Optional[int] = None
     _atom_arrived_requests: int = 0
 
     def __init__(
@@ -1616,6 +1619,13 @@ class Scheduler(
             )
             return None
         self.atom_cost_balancer = self._build_atom_cost_balancer(dp_size)
+        cost_gate = self._atom_cost_gate_enabled(dp_size)
+        exchange_costs = self.atom_cost_balancer is not None or cost_gate
+        self.atom_cost_token_weight = (
+            schedule.atom_prefill_delayer_balance_token_weight
+            if exchange_costs
+            else None
+        )
         return ATOMPrefillDelayer(
             dp_size=dp_size,
             # Spans every TP rank: a DP rank's leader reports for its TP ranks.
@@ -1630,10 +1640,41 @@ class Scheduler(
             max_queue_ms=schedule.atom_prefill_delayer_max_queue_ms,
             prefill_decode_interval=schedule.atom_prefill_delayer_decode_interval,
             # The chunk costs ride the delayer's reduce.
-            exchange_prefill_costs=self.atom_cost_balancer is not None,
+            exchange_prefill_costs=exchange_costs,
+            cost_gate=cost_gate,
             dp_rank=parallel.tp_rank // ranks_per_dp if dp_size > 1 else 0,
             is_leader=parallel.tp_rank % ranks_per_dp == 0,
+            # event_loop_overlap waits for the batch before the one it launched,
+            # event_loop_normal for that one.
+            step_lag=1 if self.enable_overlap else 0,
         )
+
+    def _atom_cost_gate_enabled(self, dp_size: int) -> bool:
+        """The delayer's cost gate. ``auto`` is ATOM's rule: with DP prefill cost
+        balancing. ``on`` exchanges the chunk costs for the gate alone when the
+        balancing is disabled. The gate judges the wait for another DP rank by the
+        cost of a chunk: it needs several DP ranks and chunked prefill."""
+        mode = get_schedule().atom_prefill_delayer_cost_gate
+        if mode == "off":
+            return False
+        if mode == "on" and (dp_size == 1 or self.chunked_prefill_size is None):
+            logger.warning(
+                "Ignoring --atom-prefill-delayer-cost-gate on: the gate needs "
+                "data-parallel attention over more than one rank and chunked prefill."
+            )
+            return False
+        enabled = mode == "on" or self.atom_cost_balancer is not None
+        if (
+            enabled
+            and self.enable_overlap
+            and envs.SGLANG_DISABLE_OVERLAP_AFTER_PREFILL.get()
+        ):
+            logger.warning(
+                "The ATOM prefill delayer's cost gate mistimes the steps around a "
+                "prefill with SGLANG_DISABLE_OVERLAP_AFTER_PREFILL: it expects the "
+                "overlap loop to wait for one batch per pass."
+            )
+        return enabled
 
     def _build_atom_cost_balancer(self, dp_size: int) -> Optional[ATOMCostBalancer]:
         """DP prefill cost balancing, on with data-parallel attention over more
@@ -1691,7 +1732,7 @@ class Scheduler(
             next_completion_steps=next_completion_steps,
             prefill_cost=(
                 self._atom_estimate_prefill_cost
-                if self.atom_cost_balancer is not None
+                if self.atom_cost_token_weight is not None
                 else None
             ),
         )
@@ -1701,7 +1742,7 @@ class Scheduler(
         as ATOM's ``_estimate_prefill_chunk_cost``: the chunked request's rest
         first, then waiting requests in queue order, each from where its
         prefill would start. An estimate: admission may park or skip some."""
-        weight = self.atom_cost_balancer.token_weight
+        weight = self.atom_cost_token_weight
         tokens, cost = 0, 0.0
         chunked_req = self.chunked_req
         if chunked_req is not None:
@@ -1861,6 +1902,7 @@ class Scheduler(
         # --enable-atom-prefill-delayer: the port of ATOM's prefill coalescer.
         self.atom_prefill_delayer = None
         self.atom_cost_balancer = None
+        self.atom_cost_token_weight = None
         # Requests queued since its previous decision.
         self._atom_arrived_requests = 0
         if get_schedule().enable_atom_prefill_delayer:

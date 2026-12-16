@@ -943,6 +943,10 @@ class TestPrepareServerArgs(CustomTestCase):
         self.assertIsNone(
             resolution_result(args, "atom_prefill_delayer_balance_min_tokens")
         )
+        # The cost gate: ATOM's rule, on with the balancing.
+        self.assertEqual(
+            resolution_result(args, "atom_prefill_delayer_cost_gate"), "auto"
+        )
 
         rejected = [
             (dict(enable_prefill_delayer=True), "enable at most one"),
@@ -965,6 +969,7 @@ class TestPrepareServerArgs(CustomTestCase):
             ),
             (dict(atom_prefill_delayer_balance_slack=-0.1), "balance-slack"),
             (dict(atom_prefill_delayer_balance_min_tokens=0), "balance-min-tokens"),
+            (dict(atom_prefill_delayer_cost_gate="yes"), "cost-gate"),
         ]
         for fields, message in rejected:
             with self.subTest(**fields), self.assertRaisesRegex(ValueError, message):

@@ -49,6 +49,16 @@ layout needs:
 * DP prefill cost balancing, which ATOM's scheduler runs on this delayer's
   reduce (``exchange_prefill_costs``), is ported in
   ``atom_prefill_cost_balance.py``.
+* The cost gate may run without that balancing
+  (``--atom-prefill-delayer-cost-gate on``): the chunk costs are exchanged for
+  the gate alone and no chunk is cut. ATOM runs it only with balancing
+  (``auto``, the default).
+* ``step_lag``: the cost gate learns its step times from the interval between
+  two decisions. ATOM takes it for the step the first one decided. SGLang's
+  overlap loop launches that step without waiting for it, and waits for the
+  step before it, so there the interval times the step one decision older
+  (``step_lag=1``). The adaptive policy's fits have ATOM's timing: SGLang does
+  not wire that policy.
 
 The rest of this docstring is ATOM's. Its "EngineCore" and ``ATOM_*``
 references describe ATOM's wiring; in SGLang the scheduler wires the delayer
@@ -174,6 +184,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections import deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, NamedTuple, Optional
 
@@ -362,6 +373,8 @@ class ATOMPrefillDelayer:
         "_stat_hold",
         "_stat_hold_decode_interval",
         "_stat_log_every",
+        "_step_lag",
+        "_untimed_steps",
         "admit_policy",
         "cpu_group",
         "dp_size",
@@ -395,9 +408,12 @@ class ATOMPrefillDelayer:
         admit_policy: str = "interval",
         dp_rank: int = 0,
         is_leader: bool = True,
+        step_lag: int = 0,
     ):
         if dp_size > 1 and cpu_group is None:
             raise ValueError("Cross-DP prefill coalescing requires a CPU group")
+        if step_lag < 0:
+            raise ValueError(f"step_lag must be non-negative; got {step_lag}")
         if not 0 <= dp_rank < dp_size:
             raise ValueError(f"dp_rank={dp_rank} outside dp_size={dp_size}")
         self.dp_size = dp_size
@@ -483,7 +499,8 @@ class ATOMPrefillDelayer:
         #                                step can admit; the fill target's
         #                                denominator. Below max_num_batched_tokens
         #                                when mixed batching reserves decode rows)
-        # With exchange_prefill_costs (DP prefill cost balancing), dp_size more:
+        # With exchange_prefill_costs (DP prefill cost balancing, the cost gate),
+        #   dp_size more:
         #   slot `_FIXED_SLOTS` + r = rank r's prefill chunk cost (one-hot, SUM
         #                → every rank's cost), read back as rank_prefill_costs
         # With cost_gate (on top of the costs), a `_Gate` after them, from
@@ -535,6 +552,11 @@ class ATOMPrefillDelayer:
         self._fired_cost = 0.0
         self._decode_tick_us = 0.0
         self._prefill_ps_per_cost = 0.0
+        # SGLang: how many decisions after a step's own the interval that times
+        # it starts (see the module docstring), and the steps decided but not
+        # timed yet, oldest first: (a prefill ran, its fired cost, decode seqs).
+        self._step_lag = step_lag
+        self._untimed_steps: deque[tuple[bool, float, int]] = deque()
 
         # Episode state. All ticks decide FIRE/HOLD in lockstep, so these evolve
         # identically on every rank (deterministic).
@@ -579,6 +601,7 @@ class ATOMPrefillDelayer:
             f"max_queue_ms={max_queue_ms} "
             f"prefill_decode_interval={prefill_decode_interval} "
             f"cost_gate={self._cost_gate} "
+            f"step_lag={step_lag} "
             f"admit_policy={admit_policy!r}"
         )
 
@@ -782,6 +805,7 @@ class ATOMPrefillDelayer:
                     "prefill and deferring to the DP-state shutdown barrier."
                 )
                 self._reset()
+                self._untimed_steps.clear()
                 self.rank_prefill_costs = []
                 return ATOMPrefillDecision(allow=True, prefillable_ranks=0)
 
@@ -983,18 +1007,30 @@ class ATOMPrefillDelayer:
         return 1.0 / max(self._arrival_gap_s, now - self._last_arrival_s)
 
     def _time_step(self, step_s: float, prefill_ran: bool) -> None:
-        """Fold the step run since the previous decision into the averages: a
-        prefill step per unit of the costliest chunk reported when it fired, a
-        decode step when decode ran and no prefill did."""
+        """Fold the step that ran since the previous decision into the
+        averages: a prefill step per unit of the costliest chunk reported when
+        it fired, a decode step when decode ran and no prefill did.
+
+        ``prefill_ran`` describes the step the previous decision chose. The
+        interval times that one (ATOM, ``step_lag`` 0) or the one chosen
+        ``step_lag`` decisions before it; with no such step, as in the first
+        interval after an idle spell, it waited for none and times none."""
         if step_s <= 0:
+            self._untimed_steps.clear()
             return
+        fired_cost = 0.0
         if prefill_ran:
-            if self._fired_cost > 0:
+            fired_cost, self._fired_cost = self._fired_cost, 0.0
+        self._untimed_steps.append((prefill_ran, fired_cost, self._prev_running_dec))
+        if len(self._untimed_steps) <= self._step_lag:
+            return
+        prefill_ran, fired_cost, running_dec = self._untimed_steps.popleft()
+        if prefill_ran:
+            if fired_cost > 0:
                 self._prefill_ps_per_cost = _ema(
-                    self._prefill_ps_per_cost, step_s * 1e12 / self._fired_cost
+                    self._prefill_ps_per_cost, step_s * 1e12 / fired_cost
                 )
-            self._fired_cost = 0.0
-        elif self._prev_running_dec > 0:
+        elif running_dec > 0:
             self._decode_tick_us = _ema(self._decode_tick_us, step_s * 1e6)
 
     def _fire(self, reason: str, g_pending: int) -> bool:
@@ -1110,6 +1146,7 @@ class ATOMPrefillDelayer:
         """Report a tick the DP group spent with no work, which schedules
         nothing: the next decision follows no step, so it times none."""
         self._last_call_s = None
+        self._untimed_steps.clear()
 
     def _hold(self, g_pending: int) -> bool:
         self._hold_ticks += 1
@@ -1212,9 +1249,10 @@ class ATOMPrefillSignals:
     # decode steps until a running decode can finish; None without decode or
     # when this rank has waiting work (read only by a rank with neither)
     next_completion_steps: Optional[int]
-    # DP prefill cost balancing: the estimated cost of the chunk this rank would
-    # prefill with the given budget (ATOM's _estimate_prefill_chunk_cost).
-    # Called at negotiation by a prefillable rank; None without balancing.
+    # DP prefill cost balancing and the cost gate: the estimated cost of the
+    # chunk this rank would prefill with the given budget (ATOM's
+    # _estimate_prefill_chunk_cost). Called at negotiation by a prefillable rank;
+    # None when neither runs.
     prefill_cost: Optional[Callable[[int], float]] = None
 
 
@@ -1231,9 +1269,10 @@ class ATOMPrefillGatePass:
     prefill when no call site was reached, so every pass on every rank runs it
     exactly once, the lockstep the delayer needs.
 
-    With DP prefill cost balancing (``balance``), a prefillable rank's estimated
-    chunk cost rides the collective, and a FIRE sets the pass's cost target
-    from every rank's cost, as ATOM's scheduler does after its decision.
+    With ``signals.prefill_cost``, a prefillable rank's estimated chunk cost
+    rides the collective, for the cost gate and for DP prefill cost balancing.
+    With balancing (``balance``) a FIRE also sets the pass's cost target from
+    every rank's cost, as ATOM's scheduler does after its decision.
     """
 
     __slots__ = ("_balance", "_decision", "_delayer", "_prefill_budget", "_signals")
@@ -1242,7 +1281,7 @@ class ATOMPrefillGatePass:
         self,
         delayer: ATOMPrefillDelayer,
         signals: ATOMPrefillSignals,
-        balance: Optional["ATOMCostBalance"] = None,
+        balance: Optional[ATOMCostBalance] = None,
     ):
         self._delayer = delayer
         self._signals = signals
@@ -1251,7 +1290,7 @@ class ATOMPrefillGatePass:
         self._decision: Optional[ATOMPrefillDecision] = None
 
     @property
-    def balance(self) -> Optional["ATOMCostBalance"]:
+    def balance(self) -> Optional[ATOMCostBalance]:
         """This pass's DP prefill cost balancing, None without it."""
         return self._balance
 
@@ -1277,7 +1316,7 @@ class ATOMPrefillGatePass:
             balance = self._balance
             cost = (
                 s.prefill_cost(budget)
-                if local_prefillable and balance is not None and s.prefill_cost
+                if local_prefillable and s.prefill_cost is not None
                 else 0.0
             )
             self._decision = self._delayer.should_allow_prefill(

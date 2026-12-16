@@ -1043,7 +1043,11 @@ def validate_atom_prefill_delayer(server_args: Any):
         cfg.atom_prefill_delayer_balance_min_tokens is not None
         and cfg.atom_prefill_delayer_balance_min_tokens < 1
     ):
-        raise ValueError("--atom-prefill-delayer-balance-min-tokens must be at least 1.")
+        raise ValueError(
+            "--atom-prefill-delayer-balance-min-tokens must be at least 1."
+        )
+    if cfg.atom_prefill_delayer_cost_gate not in ("auto", "on", "off"):
+        raise ValueError("--atom-prefill-delayer-cost-gate must be auto, on or off.")
 
 
 def disable_prefill_decode_interval_for_atom_delayer(server_args: Any):

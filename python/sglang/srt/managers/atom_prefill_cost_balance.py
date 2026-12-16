@@ -37,7 +37,8 @@ therefore balances the cost of the chunks, not their tokens:
   prefill with its whole prefill budget, ``k * (w + start + k / 2)`` per
   request: a per-token term ``w`` plus the context each new token attends;
 * the costs ride the delayer's all_reduce, one slot per DP rank
-  (``ATOMPrefillDelayer(exchange_prefill_costs=True)``, ``rank_prefill_costs``);
+  (``ATOMPrefillDelayer(exchange_prefill_costs=True)``, ``rank_prefill_costs``),
+  where the delayer's cost gate reads them too;
 * on a FIRE, every rank takes the same target, ``min(costliest, mean x (1 +
   slack))`` over the ranks that reported a cost;
 * admission then sizes each chunk to the largest ``k`` whose cost fits what is

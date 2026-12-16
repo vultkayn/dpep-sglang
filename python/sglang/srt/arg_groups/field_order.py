@@ -612,5 +612,6 @@ POSITIONAL_FIELD_ORDER = (
     "atom_prefill_delayer_balance_token_weight",
     "atom_prefill_delayer_balance_slack",
     "atom_prefill_delayer_balance_min_tokens",
+    "atom_prefill_delayer_cost_gate",
 )
 # fmt: on
