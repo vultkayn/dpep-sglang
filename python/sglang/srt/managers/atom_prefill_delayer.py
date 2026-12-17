@@ -49,6 +49,9 @@ layout needs:
 * DP prefill cost balancing, which ATOM's scheduler runs on this delayer's
   reduce (``exchange_prefill_costs``), is ported in
   ``atom_prefill_cost_balance.py``.
+* A rank's chunk cost is rounded up to the reduce's integers, where ATOM rounds
+  it down: a target below the costliest rank's own cost took one token off its
+  chunk, and that token a prefill pass of its own.
 * The cost gate may run without that balancing
   (``--atom-prefill-delayer-cost-gate on``): the chunk costs are exchanged for
   the gate alone and no chunk is cut. ATOM runs it only with balancing
@@ -183,6 +186,7 @@ DP-state barrier drives shutdown.
 from __future__ import annotations
 
 import logging
+import math
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -748,7 +752,10 @@ class ATOMPrefillDelayer:
         self._reduce_np[12] = int(prefill_budget) if prefillable else 0
         if self._cost_slots:
             self._reduce_np[_FIXED_SLOTS : self._gate_at] = 0
-            self._reduce_np[_FIXED_SLOTS + self._rank] = int(prefill_cost)
+            # SGLang: rounded up. The cost of an odd number of tokens ends in .5;
+            # ATOM's int() puts the target of a rank that prefills alone below
+            # its own chunk, which then loses its last token.
+            self._reduce_np[_FIXED_SLOTS + self._rank] = math.ceil(prefill_cost)
         # one scheduler step since the previous decision (0: none yet, or untimed)
         step_s = 0.0
         if self._cost_gate:

@@ -983,5 +983,74 @@ class TestTwoDpRanks(_AdderCase):
         self.assertGreater(chunk_cost(weight, 4096, long_chunk + 1), target0)
 
 
+class TestAloneRankKeepsItsChunk(_AdderCase):
+    """A rank that prefills alone is the costliest, so the target is its own
+    chunk's cost and nothing is cut. The cost of an odd number of tokens ends in
+    .5 and the reduce is in integers: rounded down there, it cut the chunk's last
+    token, which then took a prefill pass of its own."""
+
+    WEIGHT = 5235
+
+    def alone(self, chunk):
+        """An adder for rank 0 of two behind the real gate pass, the other rank
+        without prefill, and ``requests -> balance`` once their cost is known."""
+        balance = ATOMCostBalance(self.WEIGHT, 0.1, min_tokens=max(1, chunk // 4))
+        delayer = _cost_delayer(dp_size=2)
+        costs = []
+        gate = ATOMPrefillGatePass(
+            delayer, _signals(prefill_cost=lambda cap: sum(costs)), balance=balance
+        )
+        gate.set_prefill_budget(chunk)
+        return self.adder(chunk=chunk, gate=gate, balance=balance), balance, costs
+
+    def test_a_prompts_last_chunk_is_not_cut(self):
+        for start in (0, 4096, 48_001, 99_488):
+            for tokens in (1, 2, 63, 64, 301, 511, 512):
+                for continuing in (False, True):
+                    with self.subTest(
+                        start=start, tokens=tokens, continuing=continuing
+                    ):
+                        adder, balance, costs = self.alone(chunk=512)
+                        costs.append(chunk_cost(self.WEIGHT, start, tokens))
+                        req = _request(start + tokens, prefix_len=start)
+                        with patch("torch.distributed.all_reduce", _Recorder()):
+                            if continuing:
+                                self.assertIsNone(adder.add_chunked_req(req))
+                            else:
+                                self.add(adder, req)
+                        self.assertEqual(req.extend_end, start + tokens)
+                        self.assertIsNone(adder.new_chunked_req)
+                        # nor counted as shrunk
+                        self.assertLessEqual(balance.own_cost, balance.target)
+
+    def test_an_odd_chunk_budget_is_filled(self):
+        # Mixed batching takes the decode rows off the chunk budget.
+        adder, _, costs = self.alone(chunk=509)
+        costs.append(chunk_cost(self.WEIGHT, 48_000, 509))
+        req = _request(60_000, prefix_len=48_000)
+        with patch("torch.distributed.all_reduce", _Recorder()):
+            self.add(adder, req)
+        self.assertEqual(req.extend_end, 48_000 + 509)
+        self.assertEqual(adder.rem_chunk_tokens, 0)
+
+    def test_several_prompts_in_one_step_are_not_cut(self):
+        for sizes in ((101, 200), (101, 201), (100, 201), (1, 1, 1)):
+            with self.subTest(sizes=sizes):
+                adder, _, costs = self.alone(chunk=512)
+                reqs = [
+                    _request(48_000 + k, rid=f"r{i}", prefix_len=48_000)
+                    for i, k in enumerate(sizes)
+                ]
+                costs.extend(chunk_cost(self.WEIGHT, 48_000, k) for k in sizes)
+                with patch("torch.distributed.all_reduce", _Recorder()):
+                    for req in reqs:
+                        self.add(adder, req)
+                self.assertEqual(adder.can_run_list, reqs)
+                self.assertEqual(
+                    [req.extend_end - req.prefix_len for req in reqs], list(sizes)
+                )
+                self.assertIsNone(adder.new_chunked_req)
+
+
 if __name__ == "__main__":
     unittest.main()
