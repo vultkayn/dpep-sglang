@@ -354,6 +354,7 @@ from sglang.srt.managers.scheduler_components.weight_updater import (
 from sglang.srt.managers.scheduler_input_blocker import SchedulerInputBlocker
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
 from sglang.srt.managers.shortest_prefill_load import ShortestPrefillLoadScaling
+from sglang.srt.managers.tcp_slo_prefill import TCPSLOPrefill, planned_adder_class
 from sglang.srt.managers.utils import (
     EmbeddingBatchResult,
     GenerationBatchResult,
@@ -562,6 +563,8 @@ class Scheduler(
     # the cost gate or both; None when they exchange none
     atom_cost_token_weight: Optional[int] = None
     _atom_arrived_requests: int = 0
+    # --tcp-slo-cost-model; set by maybe_init_tcp_slo_prefill.
+    tcp_slo_prefill: Optional[TCPSLOPrefill] = None
 
     def __init__(
         self,
@@ -799,6 +802,9 @@ class Scheduler(
         self.init_dsa_kpool_truncation_align()
         self.init_mamba_truncation_align()
         self.check_truncation_align_fits_chunk()
+
+        # Init the sarathi-tcp-slo policy, which checks what is set above
+        self.maybe_init_tcp_slo_prefill()
 
         self.init_weight_updater()
 
@@ -1519,6 +1525,10 @@ class Scheduler(
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
         )
+
+    def maybe_init_tcp_slo_prefill(self) -> None:
+        if get_schedule().tcp_slo_cost_model is not None:
+            self.tcp_slo_prefill = TCPSLOPrefill.build(self)
 
     def maybe_init_dynamic_chunk_sizer(self) -> None:
         """Profile a PP prefill latency model that sizes chunks per stage."""
@@ -4920,6 +4930,8 @@ class Scheduler(
                     else None
                 ),
             )
+        elif self.tcp_slo_prefill is not None:
+            self.tcp_slo_prefill.begin_pass(running_batch)
 
         ret, running_batch = self._get_new_batch_prefill_raw(
             prefill_delayer_single_pass=prefill_delayer_single_pass,
@@ -4941,6 +4953,8 @@ class Scheduler(
             )
             if prefill_delayer_single_pass.balance is not None:
                 self.atom_cost_balancer.end_pass(prefill_delayer_single_pass.balance)
+        elif self.tcp_slo_prefill is not None:
+            self.tcp_slo_prefill.end_pass()
 
         return NextBatchPlan(batch_to_run=ret, running_batch=running_batch)
 
@@ -5018,6 +5032,10 @@ class Scheduler(
             # An empty batch has no request left to leave, and only a leaving
             # request clears the flag elsewhere, so admission would stay shut.
             running_batch.batch_is_full = False
+        tcp_slo = self.tcp_slo_prefill
+        if tcp_slo is not None and tcp_slo.chunks:
+            # The plan itself waits for what would clear the flag.
+            running_batch.batch_is_full = False
 
         if (
             running_batch.batch_is_full or len(self.waiting_queue) == 0
@@ -5078,6 +5096,11 @@ class Scheduler(
             )
         )
 
+        if tcp_slo is not None and not tcp_slo.chunks:
+            # Not before: calc_priority keeps the waiting requests' cached prefixes
+            # recent, so that they outlive the delay.
+            return None, running_batch
+
         if TEST_RETRACT and running_bs > TEST_RETRACT_NO_PREFILL_BS:
             # If we are testing retraction and the running batch size exceeds
             # TEST_RETRACT_NO_PREFILL_BS, we skip the prefill to keep the requests
@@ -5119,6 +5142,8 @@ class Scheduler(
         adder_class = self.get_prefill_adder_class()
         if atom_balance is not None:
             adder_class = cost_balanced_adder_class(adder_class)
+        if tcp_slo is not None:
+            adder_class = planned_adder_class(adder_class)
         adder = adder_class(
             self.page_size,
             self.tree_cache,
@@ -5142,6 +5167,8 @@ class Scheduler(
         if atom_balance is not None:
             # DP prefill cost balancing sizes this pass's chunks.
             adder.atom_balance = atom_balance
+        if tcp_slo is not None:
+            adder.set_plan(tcp_slo.chunks)
 
         if atom_gate is not None:
             # What one step of this pass can admit, net of mixed decode rows.
@@ -5733,6 +5760,8 @@ class Scheduler(
 
             for req in retracted_reqs:
                 self._add_request_to_queue(req, is_retracted=True)
+            if self.tcp_slo_prefill is not None:
+                self.tcp_slo_prefill.retractions += len(retracted_reqs)
         else:
             self.new_token_ratio_tracker.decay_step()
 

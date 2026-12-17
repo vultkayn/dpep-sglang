@@ -1,4 +1,5 @@
 import argparse
+import dataclasses
 import json
 import os
 import pickle
@@ -125,6 +126,7 @@ from sglang.srt.layers.moe.utils import (
     get_flashinfer_a2a_dispatch_type,
 )
 from sglang.srt.lora.backend.lora_registry import LORA_SUPPORTED_BACKENDS
+from sglang.srt.managers.tcp_slo_planner import PassCosts
 from sglang.srt.mem_cache import platform_kv_cache_dtype
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
@@ -983,6 +985,52 @@ class TestPrepareServerArgs(CustomTestCase):
             enable_prefill_delayer=True,
             atom_prefill_delayer_stall_ticks=0,
         ).resolve_once()
+
+    def test_tcp_slo(self):
+        constants = {
+            field.name: 8 if field.type == "int" else 1.0
+            for field in dataclasses.fields(PassCosts)
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path, partial = (os.path.join(directory, n) for n in ("a.json", "b.json"))
+            with open(path, "w") as f:
+                json.dump({"constants": constants}, f)
+            with open(partial, "w") as f:
+                json.dump({"constants": {"alpha": 1.0}}, f)
+            base = dict(
+                model_path="dummy", tcp_slo_cost_model=path, enable_mixed_chunk=True
+            )
+            args = ServerArgs(**base, tcp_slo_ttft_ms=2000.0, tcp_slo_tbt_ratio=0.0)
+            args.resolve_once()
+            self.assertEqual(resolution_result(args, "tcp_slo_ttft_ms"), 2000.0)
+
+            rejected = [
+                (dict(enable_mixed_chunk=False), "enable-mixed-chunk"),
+                (dict(enable_prefill_delayer=True), "enable-prefill-delayer"),
+                (dict(enable_atom_prefill_delayer=True), "enable-atom-prefill"),
+                (dict(min_free_slots_delay=4), "min-free-slots-delay"),
+                (dict(prefill_max_requests=4), "prefill-max-requests"),
+                (dict(schedule_policy="lpm"), "schedule-policy other than fcfs"),
+                (dict(pp_size=2), "pipeline parallelism"),
+                (dict(nnodes=2), "several nodes"),
+                (dict(disaggregation_mode="prefill"), "PD disaggregation"),
+                (dict(tcp_slo_ttft_ms=0.0), "ttft-ms"),
+                (dict(tcp_slo_tbt_ms=-1.0), "tbt-ms"),
+                (dict(tcp_slo_tbt_ratio=1.5), "tbt-ratio"),
+                (dict(tcp_slo_late_tolerance=-0.1), "late-tolerance"),
+                (dict(tcp_slo_min_chunk=0), "min-chunk"),
+                (dict(tcp_slo_max_planned=0), "max-planned"),
+                (dict(tcp_slo_cost_model=partial), "missing constants"),
+            ]
+            for fields, message in rejected:
+                with (
+                    self.subTest(**fields),
+                    self.assertRaisesRegex(ValueError, message),
+                ):
+                    ServerArgs(**base | fields).resolve_once()
+
+        # Without the cost model its knobs are not checked.
+        ServerArgs(model_path="dummy", tcp_slo_min_chunk=0).resolve_once()
 
     def test_atom_prefill_delayer_turns_off_the_prefill_decode_interval(self):
         # Set by the user.

@@ -431,6 +431,63 @@ class Schedule(msgspec.Struct):
     ] = "auto"
 
     # -------------------------------------------------------------------------
+    # sarathi-tcp-slo (managers/tcp_slo_planner.py)
+    # -------------------------------------------------------------------------
+    tcp_slo_cost_model: A[
+        Optional[str],
+        (
+            "Plan prefill chunks with the sarathi-tcp-slo policy, from the pass "
+            "cost constants in this JSON file (exported by thunderagent-replay). "
+            "Decodes run in every pass. The data-parallel attention ranks pack "
+            "their prefill chunks together into passes of equal cost, and delay "
+            "such a pass until the total wait of its requests equals the total "
+            "stall it adds to the decodes, or until the TTFT objective requires "
+            "it. Needs --enable-mixed-chunk."
+        ),
+    ] = None
+    tcp_slo_ttft_ms: A[
+        Optional[float],
+        (
+            "sarathi-tcp-slo: the TTFT objective in ms, from a request's arrival "
+            "at the scheduler. Unset: prefills have no deadline."
+        ),
+    ] = None
+    tcp_slo_tbt_ms: A[
+        Optional[float],
+        (
+            "sarathi-tcp-slo: cut a prefill chunk that would take its rank longer "
+            "than this, in ms, decodes included and MoE excluded. Unset: no such "
+            "cap."
+        ),
+    ] = None
+    tcp_slo_tbt_ratio: A[
+        float,
+        (
+            "sarathi-tcp-slo: the same cap, as a multiple of the mean duration of "
+            "the last 50 passes without prefill. At least 2, or 0 for no such cap."
+        ),
+    ] = 10.0
+    tcp_slo_late_tolerance: A[
+        float,
+        (
+            "sarathi-tcp-slo: a prefill predicted to miss the TTFT objective by "
+            "more than this fraction of it has no deadline any more: it would end "
+            "every delay and starve the decodes."
+        ),
+    ] = 0.2
+    tcp_slo_min_chunk: A[
+        int,
+        "sarathi-tcp-slo: the fewest tokens of a chunk that does not end its prefill.",
+    ] = 128
+    tcp_slo_max_planned: A[
+        int,
+        (
+            "sarathi-tcp-slo: the most prefills planned per rank, the first in its "
+            "queue."
+        ),
+    ] = 16
+
+    # -------------------------------------------------------------------------
     # Min free slots delay (prefill refill batching)
     # -------------------------------------------------------------------------
     min_free_slots_delay: A[

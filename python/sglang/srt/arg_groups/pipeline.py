@@ -107,11 +107,13 @@ def run_resolution_pipeline(server_args: Any) -> None:
         validate_prefill_decode_interval,
         validate_response_store,
         validate_sampling_mask_max_tokens,
+        validate_tcp_slo,
         validate_uocr_document_config,
     )
 
     run_hook(validate_prefill_decode_interval, server_args)
     run_hook(validate_atom_prefill_delayer, server_args)
+    run_hook(validate_tcp_slo, server_args)
     run_hook(validate_response_store, server_args)
     run_hook(validate_uocr_document_config, server_args)
     run_hook(validate_sampling_mask_max_tokens, server_args)

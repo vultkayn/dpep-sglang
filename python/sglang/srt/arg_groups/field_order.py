@@ -613,5 +613,12 @@ POSITIONAL_FIELD_ORDER = (
     "atom_prefill_delayer_balance_slack",
     "atom_prefill_delayer_balance_min_tokens",
     "atom_prefill_delayer_cost_gate",
+    "tcp_slo_cost_model",
+    "tcp_slo_ttft_ms",
+    "tcp_slo_tbt_ms",
+    "tcp_slo_tbt_ratio",
+    "tcp_slo_late_tolerance",
+    "tcp_slo_min_chunk",
+    "tcp_slo_max_planned",
 )
 # fmt: on

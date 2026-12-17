@@ -1070,6 +1070,55 @@ def disable_prefill_decode_interval_for_atom_delayer(server_args: Any):
     )
 
 
+def validate_tcp_slo(server_args: Any):
+    """--tcp-slo-cost-model: reject what the policy's plan does not account for,
+    and out-of-range knobs. TCPSLOPrefill.build rejects what needs the model."""
+    cfg = resolving_view(server_args)
+    if cfg.tcp_slo_cost_model is None:
+        return
+    if not cfg.enable_mixed_chunk:
+        raise ValueError(
+            "--tcp-slo-cost-model needs --enable-mixed-chunk: its decodes run in "
+            "every pass, beside the prefill chunks."
+        )
+    unsupported = {
+        "--enable-prefill-delayer": cfg.enable_prefill_delayer,
+        "--enable-atom-prefill-delayer": cfg.enable_atom_prefill_delayer,
+        "--min-free-slots-delay": cfg.min_free_slots_delay is not None,
+        "--prefill-max-requests": cfg.prefill_max_requests is not None,
+        "a --schedule-policy other than fcfs": cfg.schedule_policy != "fcfs",
+        "--enable-priority-scheduling": cfg.enable_priority_scheduling,
+        "--enable-hierarchical-cache": cfg.enable_hierarchical_cache,
+        "--enable-unified-memory": cfg.enable_unified_memory,
+        "--enable-lmcache": cfg.enable_lmcache,
+        "--enable-flexkv": cfg.enable_flexkv,
+        "speculative decoding": cfg.speculative_algorithm is not None,
+        "diffusion LLMs": cfg.dllm_algorithm is not None,
+        "PD disaggregation": cfg.disaggregation_mode != "null",
+        "pipeline parallelism": cfg.pp_size > 1,
+        "attention context parallelism": cfg.attn_cp_size > 1,
+        "elastic EP": cfg.elastic_ep_backend is not None,
+        "several nodes": cfg.nnodes > 1,
+    }
+    for what, given in unsupported.items():
+        if given:
+            raise ValueError(f"--tcp-slo-cost-model does not support {what}.")
+    for name in ("ttft_ms", "tbt_ms"):
+        value = getattr(cfg, f"tcp_slo_{name}")
+        if value is not None and not value > 0:
+            raise ValueError(f"--tcp-slo-{name.replace('_', '-')} must be positive.")
+    if cfg.tcp_slo_tbt_ratio != 0 and not cfg.tcp_slo_tbt_ratio >= 2:
+        raise ValueError("--tcp-slo-tbt-ratio must be at least 2, or 0 for no cap.")
+    if not cfg.tcp_slo_late_tolerance >= 0:
+        raise ValueError("--tcp-slo-late-tolerance must be non-negative.")
+    for name in ("min_chunk", "max_planned"):
+        if getattr(cfg, f"tcp_slo_{name}") < 1:
+            raise ValueError(f"--tcp-slo-{name.replace('_', '-')} must be at least 1.")
+    from sglang.srt.managers.tcp_slo_planner import PassCosts
+
+    PassCosts.load(cfg.tcp_slo_cost_model)  # a bad file fails before the model loads
+
+
 def validate_removed_options(server_args: Any):
     """Stop on a removed choice value or environment variable, naming what to use.
 
