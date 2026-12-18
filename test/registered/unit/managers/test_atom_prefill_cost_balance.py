@@ -238,14 +238,16 @@ class _AdderCase(CustomTestCase):
         set_global_server_args_for_scheduler(ServerArgs(model_path="dummy"))
         self.tree_cache = _tree_cache()
 
-    def adder(self, *, chunk=64, gate=None, balance=None, available=100_000):
+    def adder(
+        self, *, chunk=64, gate=None, balance=None, available=100_000, page_size=1
+    ):
         cls = (
             PrefillAdder if balance is None else cost_balanced_adder_class(PrefillAdder)
         )
         batch = MagicMock()
         batch.reqs = []
         adder = cls(
-            page_size=1,
+            page_size=page_size,
             tree_cache=self.tree_cache,
             token_to_kv_pool_allocator=_allocator(available),
             running_batch=batch,
@@ -335,6 +337,34 @@ class TestBalancedAdmission(_AdderCase):
         self.assertEqual(balance.spent, chunk_cost(0, 32, 24))
         self.assertEqual(adder.rem_chunk_tokens, 64 - 24)
         self.assertEqual(adder.budget_state(), AddReqResult.OTHER)
+
+
+    def check_one_cut(self, adder, first, second):
+        """The scheduler tracks one unfinished prompt: a second one would replace
+        it, and the first would decode with part of its prompt never prefilled."""
+        self.add(adder, first)
+        self.assertIs(adder.new_chunked_req, first)
+        self.assertLess(first.extend_end, len(first.full_untruncated_fill_ids))
+        self.assertEqual(self.add(adder, second), AddReqResult.OTHER)
+        self.assertIs(adder.new_chunked_req, first)
+        self.assertEqual(adder.can_run_list, [first])
+
+    def test_a_second_prompt_is_not_cut_on_a_hybrid_model(self):
+        # A model with recurrent states cuts on pages: the 39-token room gives a
+        # 32-token chunk, and the 7 tokens' cost left would cut the next prompt.
+        self.tree_cache.supports_mamba.return_value = True
+        self.tree_cache.supports_prefix_sharing.return_value = True
+        adder, _, balance = self.balanced(others=[512.0] * 7, page_size=8)
+        self.check_one_cut(adder, _request(96, rid="1"), _request(96, rid="2"))
+        self.assertFalse(balance.exhausted)
+
+    def test_a_second_prompt_is_not_cut_after_an_exact_cut(self):
+        # 9 tokens after 80 cached ones leave cost for one more of them not, but
+        # for several at the start of another prompt.
+        adder, _, balance = self.balanced(others=[512.0] * 7)
+        first = _request(200, rid="1", prefix_len=80)
+        self.check_one_cut(adder, first, _request(96, rid="2"))
+        self.assertFalse(balance.exhausted)
 
 
 class TestDryRun(_AdderCase):

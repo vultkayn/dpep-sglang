@@ -276,6 +276,14 @@ class ATOMCostBalanceMixin:
         balance = self.atom_balance
         if balance is None:
             return super().add_one_req(req, has_chunked_req, truncation_align_size)
+        if self.new_chunked_req is not None:
+            # A cut under the cost room leaves chunk budget, which without a
+            # balance it spends: the next prompt may join whole, not cut. The
+            # scheduler tracks one unfinished prompt, and the one a second cut
+            # replaced would decode with part of its prompt never prefilled.
+            if req.sampling_params.ignore_eos and self.tree_cache.disable:
+                return AddReqResult.OTHER  # its path takes no has_chunked_req
+            has_chunked_req = True
         gate = self.prefill_delayer_single_pass
         if gate is not None and gate.decision is None:
             # The first candidate to reach the delayer: run it dry to learn
